@@ -1,0 +1,33 @@
+{
+  "name": "@rig-local/rig",
+  "version": "0.1.9",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "rig": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "assets/seccomp"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "test": "npm run build && node --test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/qrcode": "^1.5.6",
+    "@types/ws": "^8.18.2",
+    "typescript": "^5.9.0"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4",
+    "smol-toml": "1.9.1",
+    "undici": "7.30.3",
+    "ws": "^8.23.1"
+  }
+}

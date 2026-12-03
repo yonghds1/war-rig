@@ -1,0 +1,420 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import test from 'node:test';
+import { incoming } from '../dist/channels/wecom/client.js';
+import { confined } from '../dist/sandbox/index.js';
+
+test('CLI version matches the package manifest without loading workspace config', async () => {
+  const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  for (const option of ['--version', '-v']) {
+    const result = spawnSync(process.execPath, ['dist/cli.js', option], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), version);
+  }
+});
+
+test('local preview defaults to 8080 and supports rig config preview override on docker run', async () => {
+  const { prepare, previewUrls, resolvedAppPorts, validateApplication } = await import('../dist/sandbox/index.js');
+  const app = { cwd: 'code', start: ['npm', 'start'], stop: ['true'], health: ['true'], port: 3000 };
+  assert.deepEqual(resolvedAppPorts(app), [{ host: 8080, container: 3000 }]);
+  assert.deepEqual(previewUrls(app), ['http://127.0.0.1:8080']);
+  assert.deepEqual(resolvedAppPorts(app, 18880), [{ host: 18880, container: 3000 }]);
+  assert.deepEqual(previewUrls(app, 18880), ['http://127.0.0.1:18880']);
+  assert.deepEqual(resolvedAppPorts({ ...app, port: undefined, ports: [{ container: 5173 }] }, 18880), [{ host: 18880, container: 5173 }]);
+
+  const base = await mkdtemp(join(tmpdir(), 'rig-preview-'));
+  const before = { ...process.env };
+  try {
+    const root = join(base, 'work');
+    const bin = join(base, 'bin');
+    const stateRoot = join(base, 'state');
+    const dockerArgsLog = join(base, 'docker-args.log');
+    process.env.RIG_HOME = stateRoot;
+    process.env.PATH = `${bin}:${before.PATH}`;
+    await mkdir(bin);
+    await mkdir(stateRoot, { recursive: true });
+    await mkdir(join(root, 'code'), { recursive: true });
+    await mkdir(join(root, '.rig'), { recursive: true });
+    await writeFile(join(root, '.rig', 'Dockerfile'), 'FROM alpine:3\n');
+    await writeFile(join(root, '.rig', 'sandbox.json'), JSON.stringify({
+      version: 1,
+      dockerfile: '.rig/Dockerfile',
+      app,
+    }));
+    await assert.rejects(validateApplication({ name: 'p', root }, { ...app, port: 70000 }), /1-65535/);
+    await assert.rejects(validateApplication({ name: 'p', root }, { ...app, ports: [{ host: 18880, container: 3000 }, { host: 18880, container: 4000 }] }), /宿主机端口不能重复/);
+
+    const env = { ...before, RIG_HOME: stateRoot, PATH: `${bin}:${before.PATH}` };
+    await writeFile(join(bin, 'docker'), `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(dockerArgsLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+if (process.argv[2] === 'image' && process.argv[3] === 'inspect') {
+  console.log(JSON.stringify([{ Id: 'sha256:test', Config: { Labels: {} } }]));
+}
+`, { mode: 0o700 });
+
+    const rig = (...args) => spawnSync(process.execPath, ['dist/cli.js', ...args], { env, encoding: 'utf8' });
+    assert.equal(rig('workspace', 'add', 'preview-ws', root).status, 0);
+    assert.equal(rig('workspace', 'activate', 'preview-ws').status, 0);
+    assert.equal(rig('workspace', 'app-activate', 'preview-ws').status, 0);
+    assert.equal(rig('config', 'preview', '18880').status, 0);
+    assert.equal(rig('git', 'identity', 'Alice', 'alice@example.com').status, 0);
+    assert.equal(rig('git', 'identity', 'Work', 'work@company.com', 'preview-ws').status, 0);
+    assert.equal(rig('git', 'identity', 'clear', 'preview-ws').status, 0);
+    assert.equal(rig('git', 'identity', 'clear').status, 0);
+    const savedCfg = JSON.parse(await readFile(join(stateRoot, 'config.json'), 'utf8'));
+    assert.equal(savedCfg.git, undefined);
+    assert.equal(savedCfg.workspaceGit?.['preview-ws'], undefined);
+    rig('workspace', 'start', 'preview-ws');
+    const calls = (await readFile(dockerArgsLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    const runCall = calls.find(args => args[0] === 'run');
+    assert.ok(runCall);
+    const pIdx = runCall.indexOf('-p');
+    assert.ok(pIdx >= 0);
+    assert.equal(runCall[pIdx + 1], '127.0.0.1:18880:3000');
+  } finally {
+    process.env = before;
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('only the bound private text sender can route a message', () => {
+  const body = { msgid: 'm', chattype: 'single', msgtype: 'text', from: { userid: 'owner' }, text: { content: 'hello' } };
+  const frame = { cmd: 'aibot_msg_callback', body };
+  assert.deepEqual(incoming(frame, 'owner'), { id: 'm', chat: 'owner', text: 'hello' });
+  assert.equal(incoming(frame, 'other'), undefined);
+  assert.equal(incoming({ ...frame, body: { ...body, chattype: 'group' } }, 'owner'), undefined);
+});
+
+test('parses WeCom image and mixed frames and decrypts downloaded media', async () => {
+  const { createCipheriv, randomBytes } = await import('node:crypto');
+  const { decryptWeComMedia, downloadWeComImages } = await import('../dist/channels/wecom/client.js');
+
+  const imageFrame = {
+    cmd: 'aibot_msg_callback',
+    body: {
+      msgid: 'm-img',
+      chattype: 'single',
+      msgtype: 'image',
+      from: { userid: 'owner' },
+      image: { url: 'https://wecom.example/media/1', aeskey: 'k'.repeat(43) },
+    },
+  };
+  assert.deepEqual(incoming(imageFrame, 'owner'), {
+    id: 'm-img',
+    chat: 'owner',
+    text: '',
+    remoteImages: [{ kind: 'image', url: 'https://wecom.example/media/1', aeskey: 'k'.repeat(43) }],
+  });
+
+  const mixedFrame = {
+    cmd: 'aibot_msg_callback',
+    body: {
+      msgid: 'm-mix',
+      chattype: 'single',
+      msgtype: 'mixed',
+      from: { userid: 'owner' },
+      mixed: {
+        msg_item: [
+          { msgtype: 'text', text: { content: '看下截图' } },
+          { msgtype: 'image', image: { url: 'https://wecom.example/media/2' } },
+        ],
+      },
+    },
+  };
+  assert.deepEqual(incoming(mixedFrame, 'owner'), {
+    id: 'm-mix',
+    chat: 'owner',
+    text: '看下截图',
+    remoteImages: [{ kind: 'image', url: 'https://wecom.example/media/2' }],
+  });
+
+  const fileAndQuoteFrame = {
+    cmd: 'aibot_msg_callback',
+    body: {
+      msgid: 'm-quote',
+      chattype: 'single',
+      msgtype: 'file',
+      from: { userid: 'owner' },
+      file: { url: 'https://wecom.example/file/1', filename: 'error.log' },
+      quote: {
+        msgtype: 'image',
+        image: { url: 'https://wecom.example/media/quoted' },
+      },
+    },
+  };
+  assert.deepEqual(incoming(fileAndQuoteFrame, 'owner'), {
+    id: 'm-quote',
+    chat: 'owner',
+    text: '',
+    remoteImages: [
+      { kind: 'image', url: 'https://wecom.example/media/quoted' },
+      { kind: 'file', url: 'https://wecom.example/file/1', name: 'error.log' },
+    ],
+  });
+
+  const key = randomBytes(32);
+  const aeskey = key.toString('base64').replace(/=+$/, '');
+  const plain = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+  const cipher = createCipheriv('aes-256-cbc', key, key.subarray(0, 16));
+  const encrypted = Buffer.concat([cipher.update(plain), cipher.final()]);
+
+  assert.deepEqual(decryptWeComMedia(encrypted, aeskey), plain);
+  const attachments = await downloadWeComImages(
+    [{ kind: 'image', url: 'https://wecom.example/media/1', aeskey }],
+    async () => new Response(encrypted, { status: 200 }),
+  );
+  assert.equal(attachments.length, 1);
+  assert.equal(attachments[0].kind, 'image');
+  assert.deepEqual(attachments[0].data, plain);
+  await assert.rejects(
+    downloadWeComImages([{ kind: 'image', url: 'http://wecom.example/media/1' }]),
+    /HTTPS/,
+  );
+});
+
+test('workspace registration and candidate activation use a separate state directory', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'rig-setup-'));
+  try {
+    const root = join(base, 'work');
+    const env = { ...process.env, RIG_HOME: join(base, 'private') };
+    await mkdir(join(root, '.rig'), { recursive: true });
+    await writeFile(join(root, '.rig', 'Dockerfile'), 'FROM node:22-bookworm\n');
+    await writeFile(join(root, '.rig', 'sandbox.json'), JSON.stringify({ version: 1, dockerfile: '.rig/Dockerfile' }));
+    await symlink(base, join(root, 'outside'));
+    await assert.rejects(confined(root, 'outside'), /超出工作区/);
+    function rig(...args) {
+      return spawnSync(process.execPath, ['dist/cli.js', ...args], { env, encoding: 'utf8' });
+    }
+    assert.equal(rig('workspace', 'add', 'unsafe', base).status, 1);
+    assert.equal(rig('workspace', 'add', 'demo', root).status, 0);
+    assert.equal(rig('workspace', 'activate', 'demo').status, 0);
+  } finally { await rm(base, { recursive: true }); }
+});
+
+test('workspace status does not start a stopped development container', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'rig-status-'));
+  try {
+    const root = join(base, 'work');
+    const bin = join(base, 'bin');
+    const log = join(base, 'docker.log');
+    const env = { ...process.env, RIG_HOME: join(base, 'private'), PATH: `${bin}:${process.env.PATH}`, RIG_TEST_LOG: log };
+    await mkdir(bin);
+    await mkdir(join(root, '.rig'), { recursive: true });
+    await writeFile(join(root, '.rig', 'Dockerfile'), 'FROM alpine:3\n');
+    await writeFile(join(root, '.rig', 'sandbox.json'), JSON.stringify({
+      version: 1, dockerfile: '.rig/Dockerfile',
+      app: { cwd: '.', start: ['true'], stop: ['true'], health: ['true'] },
+    }));
+    await writeFile(join(bin, 'docker'), `#!/usr/bin/env node
+require('node:fs').appendFileSync(process.env.RIG_TEST_LOG, process.argv[2] + '\\n');
+if (process.argv[2] === 'inspect') console.log('false');
+else process.exitCode = 1;
+`, { mode: 0o700 });
+    const rig = (...args) => spawnSync(process.execPath, ['dist/cli.js', 'workspace', ...args], { env, encoding: 'utf8' });
+    assert.equal(rig('add', 'demo', root).status, 0);
+    assert.equal(rig('activate').status, 0);
+    const status = rig('status');
+    assert.equal(status.status, 0, status.stderr);
+    assert.doesNotMatch(status.stdout, /应用 未就绪/);
+    const { readFile } = await import('node:fs/promises');
+    assert.match(await readFile(log, 'utf8'), /^(inspect\n)+$/);
+  } finally { await rm(base, { recursive: true }); }
+});
+
+test('pairing accepts only a matching greeting within the pairing window from a private sender', async () => {
+  const { pairOwner } = await import('../dist/channels/wecom/setup.js');
+  const frame = { cmd: 'aibot_msg_callback', body: {
+    msgid: 'm', chatid: 'chat', chattype: 'single', msgtype: 'text',
+    from: { userid: 'owner' }, text: { content: 'hi rig' },
+  } };
+  const privateMessage = incoming(frame, undefined);
+  for (const text of ['hi rig', 'hi,rig', 'Hi_rig', 'HI，RIG', 'hi-rig', '  Ｈｉ， Ｒｉｇ  ']) {
+    assert.equal(pairOwner({ ...privateMessage, text }, 2000, 1000), 'owner');
+  }
+  for (const text of ['hirig', 'hi rig 帮我查一下', '我刚发了 hi rig', 'hello rig']) {
+    assert.equal(pairOwner({ ...privateMessage, text }, 2000, 1000), undefined);
+  }
+  assert.equal(pairOwner(privateMessage, 2000, 2000), undefined);
+  assert.equal(incoming({ ...frame, body: { ...frame.body, chattype: 'group' } }, undefined), undefined);
+});
+
+test('WeCom QR setup prints a link and polls for credentials without printing them', async () => {
+  const { scanWeCom } = await import('../dist/channels/wecom/qr.js');
+  const output = [];
+  const requests = [];
+  const payloads = [
+    { scode: 'test+code', auth_url: 'https://work.weixin.qq.com/scan' },
+    { status: 'pending' },
+    { status: 'success', bot_info: { botid: 'demo-bot', secret: 'private-test-secret' } },
+  ];
+  const request = async url => {
+    requests.push(url);
+    return Response.json({ data: payloads.shift() });
+  };
+  const result = await scanWeCom(new AbortController().signal, line => output.push(line), request, async () => {});
+  assert.deepEqual(result, { botId: 'demo-bot', secret: 'private-test-secret' });
+  assert.equal(requests[0].pathname, '/ai/qc/generate');
+  assert.equal(requests[2].searchParams.get('scode'), 'test+code');
+  assert.match(output.join('\n'), /https:\/\/work\.weixin\.qq\.com\/ai\/qc\/gen\?source=wecom-cli&scode=test%2Bcode/);
+  assert.doesNotMatch(output.join('\n'), /private-test-secret/);
+});
+
+test('sandbox and application registrations are activated independently', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'rig-layout-'));
+  try {
+    const root = join(base, 'work');
+    const env = { ...process.env, RIG_HOME: join(base, 'state') };
+    await mkdir(join(root, '.rig', 'sandbox'), { recursive: true });
+    await mkdir(join(root, 'dev', 'data'), { recursive: true });
+    await mkdir(join(root, 'code'));
+    await writeFile(join(root, '.rig', 'sandbox', 'Dockerfile'), 'FROM alpine:3\n');
+    await writeFile(join(root, '.rig', 'sandbox', 'sandbox.json'), JSON.stringify({
+      version: 1, dockerfile: '.rig/sandbox/Dockerfile', protectedPaths: ['code/data'],
+    }));
+    const app = { cwd: 'code', start: ['true'], stop: ['true'], health: ['true'] };
+    await writeFile(join(root, 'dev', 'app.json'), JSON.stringify(app));
+    const rig = (...args) => spawnSync(process.execPath, ['dist/cli.js', 'workspace', ...args], { env, encoding: 'utf8' });
+    assert.equal(rig('add', 'demo', root).status, 0);
+    const activated = rig('activate');
+    assert.equal(activated.status, 0, activated.stderr);
+    const { readFile } = await import('node:fs/promises');
+    const active = JSON.parse(await readFile(join(env.RIG_HOME, 'workspaces', 'demo', 'sandbox.json'), 'utf8'));
+    assert.equal(active.app, undefined);
+    await assert.rejects(readFile(join(env.RIG_HOME, 'workspaces', 'demo', 'app.json')), { code: 'ENOENT' });
+    assert.equal(rig('app-activate').status, 0);
+    assert.deepEqual(JSON.parse(await readFile(join(env.RIG_HOME, 'workspaces', 'demo', 'app.json'), 'utf8')), app);
+    assert.equal(rig('activate').status, 0);
+    assert.deepEqual(JSON.parse(await readFile(join(env.RIG_HOME, 'workspaces', 'demo', 'app.json'), 'utf8')), app);
+    await mkdir(join(root, 'code', 'data'), { recursive: true });
+    const started = rig('start');
+    assert.equal(started.status, 1);
+    assert.match(started.stderr, /code\/data/);
+  } finally { await rm(base, { recursive: true }); }
+});
+
+test('start handles local input and records startup failure without a chat binding', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'rig-local-start-'));
+  try {
+    const root = join(base, 'work');
+    const state = join(base, 'state');
+    const bin = join(base, 'bin');
+    await mkdir(root);
+    await mkdir(bin);
+    await mkdir(join(state, 'workspaces', 'demo'), { recursive: true });
+    await writeFile(join(state, 'workspaces', 'demo', 'sandbox.json'), '{"version":1}');
+    await writeFile(join(state, 'config.json'), JSON.stringify({ main: 'claude', current: 'demo', agents: ['claude'], workspaces: { demo: root } }));
+    await writeFile(join(bin, 'docker'), '#!/bin/sh\necho PRIVATE_BUILD_OUTPUT >&2\nexit 1\n', { mode: 0o700 });
+    await writeFile(join(bin, 'claude'), `#!/bin/sh
+cat >/dev/null
+printf '%s\\n' '{"type":"result","session_id":"test","result":"LOCAL_REPLY"}'
+`, { mode: 0o700 });
+    const env = { ...process.env, RIG_HOME: state, PATH: `${bin}:${process.env.PATH}` };
+    const rig = (args, input) => spawnSync(process.execPath, ['dist/cli.js', ...args], { env, input, encoding: 'utf8', timeout: 10000 });
+    const defaultStart = rig(['start'], 'PRIVATE_CHAT_MESSAGE\n');
+    assert.equal(defaultStart.status, 0, defaultStart.stderr);
+    assert.match(defaultStart.stdout, /无法查询 Docker，仍可对话/);
+    assert.doesNotMatch(defaultStart.stdout, /正在检查沙盒配置|沙盒准备失败/);
+    const started = rig(['start', '--prepare'], 'PRIVATE_CHAT_MESSAGE\n');
+    assert.equal(started.status, 0, started.stderr);
+    const {version} = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+    assert.ok(started.stdout.includes(`Rig ${version} · 当前工作区 demo`));
+    assert.match(started.stdout, /Furiosa > .*LOCAL_REPLY/);
+    const logs = rig(['logs']);
+    assert.equal(logs.status, 0, logs.stderr);
+    assert.ok(logs.stdout.includes(`Rig ${version} 启动`));
+    assert.match(logs.stdout, /沙盒准备失败/);
+    assert.doesNotMatch(logs.stdout, /PRIVATE_CHAT_MESSAGE|PRIVATE_BUILD_OUTPUT|LOCAL_REPLY/);
+  } finally { await rm(base, { recursive: true }); }
+});
+
+test('Nux reuses existing dev settings and only proposes container-side application commands', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'rig-nux-dev-'));
+  try {
+    const root = join(base, 'work');
+    const bin = join(base, 'bin');
+    const state = join(base, 'state');
+    const appPath = join(root, 'dev', 'app.json');
+    const env = { ...process.env, RIG_HOME: state, PATH: `${bin}:${process.env.PATH}` };
+    const { readFile } = await import('node:fs/promises');
+    await mkdir(bin);
+    await mkdir(state);
+    await mkdir(join(root, 'code'), { recursive: true });
+    await mkdir(join(root, 'dev', 'lcp4'), { recursive: true });
+    const start = join(root, 'dev', 'lcp4', 'start.sh');
+    await writeFile(start, '#!/bin/sh\n# host Compose entry\n');
+    await writeFile(join(state, 'config.json'), JSON.stringify({ main: 'claude', current: 'demo', agents: ['claude'], workspaces: { demo: root } }));
+    await writeFile(join(bin, 'claude'), `#!/usr/bin/env node
+const fs = require('node:fs');
+(async () => {
+  let prompt = '';
+  for await (const chunk of process.stdin) prompt += chunk;
+  if (!prompt.includes('优先复用已有启动入口') || !prompt.includes('宿主机 Docker Compose') || !prompt.includes('code/lcp4 对应容器路径 /workspace/lcp4')) throw Error('Missing Nux reuse or mount instructions');
+  const spec = JSON.parse(fs.readFileSync(process.argv[process.argv.indexOf('--mcp-config') + 1])).mcpServers.rig;
+  const { url, token } = JSON.parse(fs.readFileSync(spec.args.at(-1)));
+  const response = await fetch(url, { method: 'POST', headers: { authorization: 'Bearer ' + token }, body: JSON.stringify({
+    id: 1, method: 'tools/call', params: { name: 'sandbox_propose', arguments: {
+      dockerfile: 'FROM alpine:3\\nWORKDIR ' + process.env.TEST_IMAGE_CWD, summary: '复用 dev/lcp4/start.sh；' + '验证方案。'.repeat(300) + '宿主机入口未接入自动启停',
+      application: JSON.stringify({ cwd: process.env.TEST_APP_CWD, start: ['true'], stop: ['true'], health: ['true'] }),
+    } },
+  }) });
+  const result = await response.json();
+  if (result.error) throw Error(result.error.message);
+  console.log(JSON.stringify({ type: 'result', session_id: 'test', result: 'ok' }));
+})().catch(error => { console.error(error.message); process.exitCode = 1; });
+`, { mode: 0o700 });
+    const plan = (cwd, imageCwd = '/workspace/lcp4') => spawnSync(process.execPath, ['dist/cli.js', 'workspace', 'init'], {
+      env: { ...env, TEST_APP_CWD: cwd, TEST_IMAGE_CWD: imageCwd }, encoding: 'utf8', timeout: 10000,
+    });
+    const wrongMount = plan('code', '/workspace/code/lcp4');
+    assert.equal(wrongMount.status, 1);
+    assert.match(wrongMount.stderr, /code\/<项目> → \/workspace\/<项目>/);
+    const rejected = plan('dev/lcp4');
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, /宿主机应用只写入方案说明/);
+    const created = plan('code');
+    assert.equal(created.status, 0, created.stderr);
+    assert.match(created.stdout, /宿主机入口未接入自动启停\n审阅草稿后/);
+    await assert.rejects(readFile(appPath), { code: 'ENOENT' });
+    const draftApp = join(root, '.rig', 'sandbox', 'app.draft.json');
+    assert.equal(JSON.parse(await readFile(draftApp, 'utf8')).cwd, 'code');
+    const rig = (...args) => spawnSync(process.execPath, ['dist/cli.js', 'workspace', ...args], { env, encoding: 'utf8' });
+    assert.equal(rig('activate').status, 0);
+    await assert.rejects(readFile(join(state, 'workspaces', 'demo', 'app.json')), { code: 'ENOENT' });
+    assert.equal(rig('app-activate').status, 0);
+    assert.equal(JSON.parse(await readFile(join(state, 'workspaces', 'demo', 'app.json'), 'utf8')).cwd, 'code');
+    const maintained = '{"cwd":"code","start":["maintained"],"stop":["true"],"health":["true"]}\n';
+    await writeFile(appPath, maintained);
+    const reused = plan('code');
+    assert.equal(reused.status, 0, reused.stderr);
+    assert.equal(await readFile(appPath, 'utf8'), maintained);
+    assert.equal(await readFile(start, 'utf8'), '#!/bin/sh\n# host Compose entry\n');
+    assert.match(await readFile(join(root, 'dev', 'sandbox-plan.json'), 'utf8'), /宿主机入口未接入自动启停/);
+  } finally { await rm(base, { recursive: true }); }
+});
+
+
+test('workspace doctor distinguishes Docker query failure from a missing container', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'rig-docker-status-'));
+  try {
+    const env = { ...process.env, RIG_HOME: join(dir, 'state'), PATH: `${dir}:${process.env.PATH}` };
+    await mkdir(join(env.RIG_HOME, 'workspaces', 'demo'), { recursive: true });
+    await writeFile(join(env.RIG_HOME, 'config.json'), JSON.stringify({ current: 'demo', workspaces: { demo: dir }, agents: ['codex'] }));
+    await writeFile(join(env.RIG_HOME, 'workspaces', 'demo', 'sandbox.json'), '{"version":1}');
+    await writeFile(join(dir, 'docker'), '#!/bin/sh\necho "$RIG_TEST_DOCKER_ERROR" >&2\nexit 1\n', { mode: 0o700 });
+    const rig = (action, dockerError) => spawnSync(process.execPath, ['dist/cli.js', 'workspace', action], {
+      env: { ...env, RIG_TEST_DOCKER_ERROR: dockerError }, encoding: 'utf8', timeout: 5000,
+    });
+    const denied = rig('doctor', 'permission denied while trying to connect to the Docker daemon socket');
+    assert.equal(denied.status, 1);
+    assert.match(denied.stderr, /无法查询 Docker/);
+    assert.doesNotMatch(denied.stderr, /开发容器未运行/);
+    assert.match(rig('status', 'permission denied').stdout, /状态未知（无法查询 Docker）/);
+    const missing = rig('doctor', 'Error: No such object: rig-demo');
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /开发容器未运行/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
