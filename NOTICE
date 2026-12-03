@@ -1,0 +1,16 @@
+War Rig
+Copyright 2026 War Rig contributors
+
+This project is licensed under the Apache License, Version 2.0.
+
+Third-party material:
+
+assets/seccomp/codex-native.json is derived from Moby profiles'
+seccomp/default.json at commit
+a0fa70805f742f7da15b367770d802ea2a86c68b.
+Source: https://github.com/moby/profiles/blob/a0fa70805f742f7da15b367770d802ea2a86c68b/seccomp/default.json
+Licensed under the Apache License, Version 2.0.
+War Rig adds allowances for nested user namespaces and mount operations.
+See assets/seccomp/README.md and assets/seccomp/LICENSE.
+
+Third-party dependencies remain subject to their respective licenses.
