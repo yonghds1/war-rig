@@ -28,7 +28,7 @@
     "node": ">=18.17.0"
   },
   "scripts": {
-    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json && node -e \"const fs=require('node:fs'),p=require('./package.json');for(const f of new Set(Object.values(p.bin||{})))fs.chmodSync(f,0o755)\"",
     "prepack": "npm run build",
     "test": "npm run build && node --test"
   },

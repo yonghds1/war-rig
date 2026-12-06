@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -251,5 +252,13 @@ test('rig plugin install, list, enable, doctor, uninstall and external channel C
     assert.equal(cfgAfter.activeChannel, undefined);
   } finally {
     await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('all package.json bin targets are executable after build', async () => {
+  if (process.platform === 'win32') return;
+  const pkg = JSON.parse(await readFile('package.json', 'utf8'));
+  for (const binPath of new Set(Object.values(pkg.bin ?? {}))) {
+    await access(binPath, constants.X_OK);
   }
 });
