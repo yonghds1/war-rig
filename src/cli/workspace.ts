@@ -7,6 +7,7 @@ import {
   app,
   build,
   checkAgents,
+  cleanApp,
   container,
   execute,
   prepare,
@@ -98,7 +99,32 @@ export async function handleWorkspace(args: string[], settings: Config): Promise
       if (urls.length) console.log(`本机预览：${urls.join('  ')}`);
       return true;
     }
+    case 'app-stop': {
+      await app(ws, 'stop');
+      console.log('已停止应用与基础设施服务');
+      return true;
+    }
+    case 'app-restart': {
+      await app(ws, 'stop').catch(() => {});
+      await app(ws, 'start');
+      await app(ws, 'health');
+      const urls = previewUrls((await active(ws)).app, effectivePreviewPort(settings, ws.name));
+      if (urls.length) console.log(`本机预览：${urls.join('  ')}`);
+      return true;
+    }
+    case 'app-clean': {
+      await cleanApp(ws);
+      console.log('已停止并清理应用及隔离基础设施容器、网络和数据卷');
+      return true;
+    }
     case 'start': {
+      await prepare(ws, { phase: console.log, detail: console.log });
+      await checkAgents(ws, settings.agents);
+      return true;
+    }
+    case 'restart': {
+      await app(ws, 'stop').catch(() => {});
+      if (await running(ws)) await execute('docker', ['stop', container(ws)]);
       await prepare(ws, { phase: console.log, detail: console.log });
       await checkAgents(ws, settings.agents);
       return true;
@@ -118,7 +144,7 @@ export async function handleWorkspace(args: string[], settings: Config): Promise
       }
       return true;
     }
-    case 'stop': await app(ws, 'stop'); if (await running(ws)) await execute('docker', ['stop', container(ws)]); return true;
+    case 'stop': await app(ws, 'stop').catch(() => {}); if (await running(ws)) await execute('docker', ['stop', container(ws)]); return true;
     case 'recreate': await recreateContainer(ws); return true;
     case 'rebuild':
       if (await running(ws)) throw new Error('请先停止工作区');

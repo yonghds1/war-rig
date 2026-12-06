@@ -1,28 +1,38 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, stat, unlink } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agentText, runAgent, type Provider } from '../agents/runtime.js';
-import type { Message } from '../channels/wecom/client.js';
+import { AppServerUnavailableError, CodexAppServerSession } from '../agents/codex-app-server.js';
+import { agentProgress, agentText, runAgent, type Provider } from '../agents/runtime.js';
+import type { ChannelMessage as Message } from '../channels/types.js';
 import { stageAttachments, type StoredAttachment } from '../core/attachments.js';
 import { effectivePreviewPort, home, read, save, workspace, type Config } from '../core/config.js';
+import { anySignal } from '../core/signal.js';
 import { modelOptions, resolveRoles } from '../core/roles.js';
 import { writeTask } from '../core/tasks.js';
+import { BUILTIN_PLUGINS, resolveWorkspacePlugins } from '../plugins/index.js';
 import {
+  activate,
   active,
   agentLaunch,
   app,
+  type AppPort,
   checkAgents,
+  cloneCodeRepo,
+  confined,
   container,
   execute,
+  inspectCodeDir,
   prepare,
   previewUrls,
+  readDraft,
   refresh,
   registerApplication,
   running,
   sandboxReadiness,
   stateDir,
   verifiedAgents,
+  workspaceProgress,
   type Workspace,
 } from '../sandbox/index.js';
 import { startMcpServer } from './mcp-server.js';
@@ -39,10 +49,17 @@ export class Runtime {
   private setup?: Promise<void>;
   private startupFailed?: string;
   private readonly notReady = '沙盒正在准备，只能与主 Agent 对话；开发请求未受理、未排队、未执行，请就绪后重新提出';
-  private waiters = new Map<string, { ws: Workspace; chat: string; task: string }>();
   private attachments = new Map<string, Map<string, StoredAttachment>>();
   private background?: Promise<void>;
   private execution?: Execution;
+  private appStates = new Map<string, { status: 'starting' | 'ready' | 'failed'; stage?: string; detail?: string; preview?: string[]; startedAt: number; promise?: Promise<void> }>();
+  private persistentMain = new Map<string, {
+    server: CodexAppServerSession;
+    mcp: Awaited<ReturnType<typeof startMcpServer>>;
+    setTools: (t: Record<string, Tool>) => void;
+    model?: string;
+    conf: string;
+  }>();
   private turns = new Map<string, Promise<void>>();
   private seen = new Set<string>();
   private closing = false;
@@ -53,8 +70,34 @@ export class Runtime {
     private send: Send,
     private record = (_event: string, _task?: string) => {},
     private taskNotice?: Send,
+    private liveProgress?: (text: string) => void,
   ) {
     this.current = config.current;
+  }
+
+  executionSummary(ws?: Workspace) {
+    const e = this.execution;
+    if (!e || (ws && e.ws.name !== ws.name)) return;
+    const elapsedSeconds = e.startedAt ? Math.round((Date.now() - e.startedAt) / 1000) : undefined;
+    return {
+      id: e.id,
+      status: e.status,
+      elapsedSeconds,
+      currentStep: e.currentStep,
+      recentSteps: e.recentSteps,
+    };
+  }
+
+  appSummary(ws: Workspace): { status: string; stage?: string; detail?: string; preview?: string[]; elapsedSeconds?: number } | undefined {
+    const state = this.appStates.get(ws.name);
+    if (!state) return;
+    return {
+      status: state.status,
+      ...(state.stage ? { stage: state.stage } : {}),
+      ...(state.preview?.length ? { preview: state.preview } : {}),
+      ...(state.detail ? { detail: state.detail } : {}),
+      elapsedSeconds: Math.round((Date.now() - state.startedAt) / 1000),
+    };
   }
 
   async startup(ws: Workspace, progress: (text: string) => void, detail = progress) {
@@ -100,7 +143,13 @@ export class Runtime {
       await this.send(chat, `[${ws.name}] 开发容器和执行 Agent 已就绪。${health}。`);
       return;
     }
-    if (spec && !replace) {
+    let activeSpec = spec;
+    if (!activeSpec && !replace && await readDraft(ws).then(() => true, () => false)) {
+      await activate(ws);
+      activeSpec = await active(ws).catch(() => undefined);
+      await this.send(chat, `[${ws.name}] 已自动启用沙盒草稿（.rig/sandbox/Dockerfile）。`);
+    }
+    if (activeSpec && !replace) {
       if (this.execution && ['preparing', 'running', 'finishing'].includes(this.execution.status)) {
         await this.send(chat, '有执行正在进行，请稍后重新请求启动沙盒。');
         return;
@@ -108,22 +157,48 @@ export class Runtime {
       this.setup = this.applySandbox({ ws, chat }).catch(() => console.error('沙盒状态回报失败')).finally(() => { this.setup = undefined; });
       return;
     }
+    const codeStatus = await inspectCodeDir(ws).catch(() => ({ exists: false, hasCode: false }));
+    if (!activeSpec && !codeStatus.hasCode) {
+      await this.send(chat, `[${ws.name}] 当前工作区尚未包含项目源码（缺少 code/ 或 code/ 为空）。请直接发送 Git 仓库地址（可附带分支名）让我下载到 code/，或自行将源码放入 ${ws.root}/code/ 后再发送「初始化并启动沙盒」。`);
+      return;
+    }
+    if (replace) {
+      if (this.execution && ['preparing', 'running', 'finishing'].includes(this.execution.status)) {
+        await this.send(chat, '有执行正在进行，请稍后重新配置沙盒。');
+        return;
+      }
+      const hasOldContainer = await execute('docker', ['inspect', container(ws)], { timeout: 5000 }).then(() => true, () => false);
+      if (hasOldContainer) {
+        this.liveProgress?.('检测到旧开发容器，正在停止并清理以便重新配置');
+        await app(ws, 'stop').catch(() => {});
+        await execute('docker', ['rm', '-f', container(ws)], { timeout: 15000 }).catch(() => {});
+        await this.send(chat, `[${ws.name}] 已清理旧开发容器，正在重新分析并生成沙盒配置（约需 1～2 分钟）...`);
+      } else {
+        await this.send(chat, `[${ws.name}] 正在分析项目并重新规划沙盒与联调配置（约需 1～2 分钟）...`);
+      }
+    }
     await this.planSandbox(ws, chat, replace);
   }
 
   async planSandbox(ws: Workspace, chat: string, replace = false, local = false) {
+    if (!replace) {
+      if (local) console.log('正在分析工作区并规划沙盒与联调配置...');
+      else this.liveProgress?.('正在分析项目并规划沙盒与联调配置（约需 1～2 分钟）');
+    }
     await this.enqueue(ws, chat, SANDBOX_PLAN_PROMPT, replace ? 'replace' : 'create', local);
   }
 
   private async applySandbox(proposal: { ws: Workspace; chat: string }) {
     const { ws, chat } = proposal;
+    const report = (text: string) => { this.record(text); this.liveProgress?.(text); };
     try {
-      await this.send(chat, `[${ws.name}] 正在准备已启用的沙盒配置。`);
-      await prepare(ws);
-      const agents = await checkAgents(ws, this.config.agents);
+      await this.send(chat, `[${ws.name}] 正在准备已启用的沙盒配置（正在构建/启动开发容器）。`);
+      await prepare(ws, { phase: report, detail: report, signal: this.signal.signal });
+      const agents = await checkAgents(ws, this.config.agents, report, this.signal.signal, { reuse: true });
       await this.send(chat, `[${ws.name}] 开发容器就绪，可派发 ${agents.join(', ')}。未启动应用服务。`);
     } catch (error) {
       const detail = error instanceof Error ? error.message.split('\n')[0] : '未知错误';
+      report(`沙盒准备失败：${detail}`);
       await this.send(chat, `[${ws.name}] 沙盒准备失败。${detail}`);
     }
   }
@@ -133,6 +208,12 @@ export class Runtime {
     this.signal.abort();
     this.execution?.controller.abort();
     clearTimeout(this.execution?.timer);
+    for (const entry of this.persistentMain.values()) {
+      entry.server.close();
+      entry.mcp.close();
+      await unlink(entry.conf).catch(() => {});
+    }
+    this.persistentMain.clear();
     await Promise.allSettled([...this.turns.values(), this.background, this.setup]);
   }
 
@@ -216,19 +297,34 @@ export class Runtime {
     let sent = false;
     const target = () => this.execution?.ws.name === ws.name ? this.execution : undefined;
     const available = probe || preparingAtRequest || this.setup ? [] : await verifiedAgents(ws);
+    const wp = probe || planning ? undefined : await workspaceProgress(ws).catch(() => undefined);
     const hasConfiguredSandbox = !probe && !planning && !preparingAtRequest && !this.setup && !available.length
-      && this.config.agents.length > 0 && await active(ws).then(() => true, () => false);
+      && this.config.agents.length > 0 && (wp ? wp.hasActiveSandbox : await active(ws).then(() => true, () => false));
     const requireReady = () => {
       if (this.closing) throw new Error('Rig 正在关闭；请求未受理');
       if (preparingAtRequest || this.setup) throw new Error(this.notReady);
     };
     let called = false;
+    const timeoutMs = probe ? 45_000 : planning ? 300_000 : 180_000;
+    const timeoutController = new AbortController();
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let timeoutPaused = 0;
+    const resetTimeout = () => {
+      clearTimeout(timeoutTimer);
+      if (timeoutPaused > 0) return;
+      timeoutTimer = setTimeout(() => timeoutController.abort(), timeoutMs);
+      timeoutTimer.unref?.();
+    };
+    const pauseTimeout = () => { timeoutPaused++; clearTimeout(timeoutTimer); };
+    const resumeTimeout = () => { timeoutPaused = Math.max(0, timeoutPaused - 1); resetTimeout(); };
+    resetTimeout();
     const tools: Record<string, Tool> = probe ? {
       probe: { description: '验证 Rig MCP 连通性', fields: [], call: () => { called = true; return 'RIG_OK'; } },
     } : planning ? createSandboxPlanningTools({
       ws,
       chat,
       local,
+      agents: this.config.agents,
       isCurrent: () => this.current === ws.name,
       isSent: () => sent,
       markSent: () => { sent = true; },
@@ -239,14 +335,7 @@ export class Runtime {
         await save(dir, 'memory.json', { ...previous, [key]: note });
         return '已记录';
       } },
-      defer: { description: '登记待办，执行名额释放后通知主会话重新派发', fields: ['task'], call: ({ task }) => {
-        requireReady();
-        if (!this.execution || !['preparing', 'running', 'finishing'].includes(this.execution.status)) throw new Error('执行名额空闲，请直接派发');
-        const id = randomUUID();
-        this.waiters.set(id, { ws, chat, task });
-        return id;
-      } },
-      dispatch: { description: '派发源码分析（含只读）或开发任务。由宿主 Rig 检查就绪，无需先运行 doctor；成功立即返回编号。若需子 Agent 查看本轮图片或文件附件，在可选 images（或 attachments）参数传入逗号分隔的附件 id', fields: ['agent', 'task'], optional: ['role', 'model', 'images', 'attachments'], call: async ({ agent, task, role = 'developer', model, images: imageIds, attachments: attachmentIds, ...extra }) => {
+      dispatch: { description: '派发源码分析（含只读）或开发任务。由宿主 Rig 检查就绪，无需先运行 doctor；成功立即返回编号。若需子 Agent 查看本轮图片或文件附件，在可选 images（或 attachments）参数传入逗号分隔的附件 id；若子 Agent 完成后需要由你继续执行下一步（例如调用 app_register + app_start），在可选 followUp 传入后续动作说明，Rig 会自动唤醒你接力', fields: ['agent', 'task'], optional: ['role', 'model', 'images', 'attachments', 'followUp'], call: async ({ agent, task, role = 'developer', model, images: imageIds, attachments: attachmentIds, followUp, ...extra }) => {
         requireReady();
         if (Object.hasOwn(extra, 'mode')) throw new Error('dispatch 不再支持 mode 参数；请把操作范围直接写入 task 后重新派发');
         const position = roles.get(role);
@@ -276,7 +365,16 @@ export class Runtime {
           throw error;
         }
         if (this.execution) clearTimeout(this.execution.timer);
-        const execution: Execution = { id: randomUUID().slice(0, 8), acceptedAt: new Date().toISOString(), ws, chat, status: 'preparing', result: '', controller: new AbortController() };
+        const execution: Execution = {
+          id: randomUUID().slice(0, 8),
+          acceptedAt: new Date().toISOString(),
+          ws,
+          chat,
+          status: 'preparing',
+          result: '',
+          ...(followUp?.trim() ? { followUp: followUp.trim() } : {}),
+          controller: new AbortController(),
+        };
         this.execution = execution;
         try {
           await this.persistTask(execution, agent as Provider);
@@ -318,10 +416,10 @@ export class Runtime {
         },
       },
       app_register: {
-        description: '登记并启用当前工作区的容器内应用服务配置（由宿主直接写入并校验，无需在容器内运行 rig 命令）。start/stop/health 须为 JSON 字符串数组，cwd 须位于 code/ 下',
+        description: '登记并启用当前工作区的容器内应用服务配置（由宿主直接写入并校验，无需在容器内运行 rig 命令）。start/stop/health 须为 JSON 字符串数组，cwd 须位于 code/ 下；单端口可用 port，多端口可用 ports（JSON 数组如 [{"host":18880,"container":8080},{"host":15000,"container":5000}]），可选 infra JSON 对象配置宿主机隔离中间件启停；start 必须后台启动服务并立即退出（不可前台阻塞）',
         fields: ['cwd', 'start', 'stop', 'health'],
-        optional: ['port', 'refresh'],
-        call: async ({ cwd, start, stop, health, port, refresh: refreshRaw }) => {
+        optional: ['port', 'ports', 'refresh', 'infra'],
+        call: async ({ cwd, start, stop, health, port, ports: portsRaw, refresh: refreshRaw, infra: infraRaw }) => {
           requireReady();
           const parseCmd = (label: string, raw: string) => {
             try {
@@ -332,13 +430,22 @@ export class Runtime {
               throw new Error(`${label} 必须是 JSON 字符串数组，例如 ["sh","-c","..."]`);
             }
           };
+          const parseJson = <T>(label: string, raw: string): T => {
+            try {
+              return JSON.parse(raw) as T;
+            } catch {
+              throw new Error(`${label} 必须是合法 JSON`);
+            }
+          };
           const application = {
             cwd,
             start: parseCmd('start', start),
             stop: parseCmd('stop', stop),
             health: parseCmd('health', health),
             ...(port !== undefined ? { port: Number(port) } : {}),
-            ...(refreshRaw !== undefined ? { refresh: JSON.parse(refreshRaw) as Record<string, string[]> } : {}),
+            ...(portsRaw !== undefined ? { ports: parseJson<AppPort[]>('ports', portsRaw) } : {}),
+            ...(refreshRaw !== undefined ? { refresh: parseJson<Record<string, string[]>>('refresh', refreshRaw) } : {}),
+            ...(infraRaw !== undefined ? { infra: parseJson<NonNullable<import('../sandbox/index.js').Sandbox['app']>['infra']>('infra', infraRaw) } : {}),
           };
           await registerApplication(ws, application);
           const preview = previewUrls(application, effectivePreviewPort(this.config, ws.name));
@@ -346,16 +453,70 @@ export class Runtime {
         },
       },
       app_start: {
-        description: '启动当前工作区已登记的应用服务并检查健康状态，返回本机预览地址（由宿主直接执行，无需派发子 Agent）',
+        description: '异步启动当前工作区已登记的应用服务并在后台检查健康状态，立即返回启动中状态（不阻塞对话）。可传可选 followUp 在就绪后自动唤醒继续处理；就绪或失败后会通知用户/主 Agent。若失败，可根据报错日志派发容器子 Agent 修复后通过 followUp 接力重试',
         fields: [],
-        call: async () => {
+        optional: ['followUp'],
+        call: ({ followUp }) => {
           requireReady();
-          const spec = await active(ws);
-          if (!spec.app) throw new Error('未配置应用服务，请先登记 dev/app.json 并执行 rig workspace app-activate');
-          await app(ws, 'start');
-          await app(ws, 'health');
-          const preview = previewUrls(spec.app, effectivePreviewPort(this.config, ws.name));
-          return { status: 'ready', ...(preview.length ? { preview } : {}) };
+          const current = this.appStates.get(ws.name);
+          if (current?.status === 'starting') {
+            return { status: 'starting', stage: current.stage };
+          }
+          const state: { status: 'starting' | 'ready' | 'failed'; stage?: string; detail?: string; preview?: string[]; startedAt: number; promise?: Promise<void> } = {
+            status: 'starting',
+            stage: '正在启动基础设施与应用服务...',
+            startedAt: Date.now(),
+          };
+          this.appStates.set(ws.name, state);
+          state.promise = (async () => {
+            let lastEmit = Date.now();
+            const heartbeat = setInterval(() => {
+              if (state.status !== 'starting' || Date.now() - lastEmit < 25000) return;
+              lastEmit = Date.now();
+              const elapsed = Math.round((lastEmit - state.startedAt) / 1000);
+              this.liveProgress?.(`[应用] 启动中（已耗时 ${elapsed} 秒）${state.stage ? ` · ${state.stage}` : ''}`);
+            }, 10000);
+            heartbeat.unref?.();
+            try {
+              this.record('应用启动已受理');
+              this.liveProgress?.(`[应用] ${state.stage}`);
+              await app(ws, 'start');
+              state.stage = '正在检查应用健康状态...';
+              lastEmit = Date.now();
+              this.liveProgress?.(`[应用] ${state.stage}`);
+              await app(ws, 'health');
+              const spec = await active(ws);
+              const preview = previewUrls(spec.app, effectivePreviewPort(this.config, ws.name));
+              state.status = 'ready';
+              state.stage = '已就绪';
+              state.preview = preview;
+              const previewNote = preview.length ? `；预览地址：${preview.join(' ')}` : '';
+              this.record(`应用服务已就绪${previewNote}`);
+              this.liveProgress?.(`[应用] 已就绪${previewNote}`);
+              if (followUp?.trim()) {
+                await this.enqueue(ws, chat, `[app_start 完成] 应用服务已启动并通过健康检查${previewNote}。\n请继续执行后续要求：${followUp}`).catch(() => {});
+              } else if (this.taskNotice) {
+                await this.taskNotice(chat, `[${ws.name}] 应用服务已启动并通过健康检查${previewNote}`).catch(() => {});
+              } else {
+                await this.enqueue(ws, chat, `[app_start 完成] 应用服务已启动并通过健康检查${previewNote}，请向用户汇报结果。`).catch(() => {});
+              }
+            } catch (error) {
+              const detail = error instanceof Error ? error.message : String(error);
+              state.status = 'failed';
+              state.stage = '启动失败';
+              state.detail = detail.slice(0, 1500);
+              this.record(`应用启动失败：${state.detail}`);
+              this.liveProgress?.(`[应用] 启动失败：${state.detail.split('\n')[0]}`);
+              await this.enqueue(
+                ws,
+                chat,
+                `[app_start 失败] ${state.detail}${followUp?.trim() ? `\n原后续要求：${followUp}` : '。请分析失败原因并决定派发子 Agent 修复后重试或告知用户。'}`,
+              ).catch(() => {});
+            } finally {
+              clearInterval(heartbeat);
+            }
+          })();
+          return { status: 'starting', stage: state.stage };
         },
       },
       app_stop: {
@@ -363,26 +524,103 @@ export class Runtime {
         fields: [],
         call: async () => {
           requireReady();
-          await app(ws, 'stop');
-          return { status: 'stopped' };
+          pauseTimeout();
+          try {
+            await app(ws, 'stop');
+            this.appStates.delete(ws.name);
+            return { status: 'stopped' };
+          } finally {
+            resumeTimeout();
+          }
         },
       },
-      status: { description: '由宿主 Rig 查询沙盒状态和当前任务进度。无任务不等于沙盒未就绪', fields: [], call: async () => {
+      status: { description: '由宿主 Rig 查询沙盒状态、应用启动状态和当前任务进度。无任务不等于沙盒未就绪', fields: [], call: async () => {
         const sandbox = this.setup ? { state: 'preparing', agents: [] } : await sandboxReadiness(ws);
         const e = target();
-        return { sandbox, status: e?.status ?? 'idle', ...(e && { id: e.id, result: e.result, refresh: e.refreshStatus }) };
+        const elapsedSeconds = e?.startedAt ? Math.round((Date.now() - e.startedAt) / 1000) : undefined;
+        let appState = this.appSummary(ws);
+        if (!appState && sandbox.state === 'ready') {
+          const spec = await active(ws).catch(() => undefined);
+          if (spec?.app) {
+            const healthy = await app(ws, 'health').then(() => true, () => false);
+            const preview = previewUrls(spec.app, effectivePreviewPort(this.config, ws.name));
+            appState = {
+              status: healthy ? 'ready' : 'idle',
+              stage: healthy ? '已就绪' : '未启动',
+              ...(healthy && preview.length ? { preview } : {}),
+            };
+          }
+        }
+        return {
+          sandbox,
+          ...(appState ? { app: appState } : {}),
+          status: e?.status ?? 'idle',
+          ...(e && {
+            id: e.id,
+            ...(elapsedSeconds !== undefined ? { elapsedSeconds } : {}),
+            ...(e.currentStep ? { currentStep: e.currentStep } : {}),
+            ...(e.recentSteps?.length ? { recentSteps: e.recentSteps } : {}),
+            result: e.result,
+            refresh: e.refreshStatus,
+          }),
+        };
       } },
       stop: { description: '请求停止当前开发', fields: [], call: () => { target()?.controller.abort(); return '已发出停止请求'; } },
-      report: { description: '向原对话发送一条合并消息', fields: ['message'], call: async ({ message }) => {
-        await this.send(chat, `[${ws.name}] ${message}`); sent = true; return '已发送';
-      } },
-      schedule: { description: `预约 ${this.config.progressMinutes ?? 5} 分钟后醒来查询执行并汇报`, fields: [], call: () => {
-        const e = target();
-        if (!e || !['preparing', 'running'].includes(e.status)) return '无正在运行的执行';
-        clearTimeout(e.timer);
-        e.timer = setTimeout(() => { void this.enqueue(ws, e.chat, '定时事件，请查询执行进度并合并汇报。').catch(() => {}); }, (this.config.progressMinutes ?? 5) * 60000);
-        return '已预约';
-      } },
+      report: {
+        description: '向原对话发送一条合并消息，可选传入截图文件名/路径（images，逗号分隔，位于工作区 screenshots 目录内）',
+        fields: ['message'],
+        optional: ['images'],
+        call: async ({ message, images }) => {
+          const resolvedImages: string[] = [];
+          if (images?.trim()) {
+            const shotDir = join(stateDir(ws), 'agent-home', 'screenshots');
+            for (const rawItem of images.split(',').map(s => s.trim()).filter(Boolean)) {
+              const name = basename(rawItem);
+              if (!/\.(?:png|jpe?g|webp)$/i.test(name)) {
+                throw new Error(`不支持的截图格式：${rawItem}`);
+              }
+              const full = await confined(shotDir, name);
+              const info = await stat(full).catch(() => undefined);
+              if (!info?.isFile()) throw new Error(`截图文件不存在：${name}`);
+              resolvedImages.push(full);
+            }
+          }
+          const suffix = resolvedImages.length ? `\n${resolvedImages.map(p => `[截图] ${p}`).join('\n')}` : '';
+          await this.send(chat, `[${ws.name}] ${message}${suffix}`, resolvedImages.length ? { images: resolvedImages } : undefined);
+          sent = true;
+          return '已发送';
+        },
+      },
+      code_clone: {
+        description: '将 Git 仓库克隆到工作区 code/ 目录下，支持可选分支名（branch）和目标目录名（dir）。出错时会返回具体错误，请如实告知用户',
+        fields: ['url'],
+        optional: ['branch', 'dir'],
+        call: async ({ url, branch, dir: targetDir }) => {
+          pauseTimeout();
+          try {
+            const cloned = await cloneCodeRepo(ws, { url, branch, dir: targetDir });
+            const branchNote = cloned.branch ? `（分支 ${cloned.branch}）` : '';
+            const hasSandbox = await active(ws).then(() => true, () => false);
+            return `已将仓库克隆到 code/${cloned.dir}${branchNote}。${hasSandbox ? '当前工作区已有沙盒配置；若新仓库引入了新依赖或需要更新环境，可调用 sandbox_setup(replace="true") 重新生成草稿。' : '当前尚未配置开发沙盒，请立即调用 sandbox_setup 分析源码并生成沙盒草稿及 dev 联调方案（除非用户明确要求暂不配置）。'}`;
+          } finally {
+            resumeTimeout();
+          }
+        },
+      },
+      sandbox_setup: {
+        description: '初始化、启动或重新配置当前工作区的开发沙盒（当用户希望配置环境、生成 Dockerfile 草稿、启动沙盒或重新配置沙盒时调用）。可选参数 replace 传 "true" 表示重新规划沙盒草稿',
+        fields: [],
+        optional: ['replace'],
+        call: ({ replace }) => {
+          if (this.closing) throw new Error('Rig 正在关闭；请求未受理');
+          this.startupFailed = undefined;
+          void this.inspectSandbox(ws, chat, replace === 'true').catch(error => {
+            const detail = error instanceof Error ? error.message.split('\n')[0] : '未知错误';
+            void this.send(chat, `[${ws.name}] 沙盒配置失败：${detail}`).catch(() => {});
+          });
+          return '已启动沙盒检查与配置流程，相关进度或草稿将直接发送到对话。';
+        },
+      },
     };
 
     const mcp = await startMcpServer(tools, token);
@@ -394,11 +632,12 @@ export class Runtime {
       const toolNames = Object.keys(tools).map(name => `mcp__rig__${name}`);
       await save(dir, agentConfig, { mcpServers: { rig: { command: process.execPath, args } } });
       const options = provider === 'claude'
-        ? ['--tools', '', '--strict-mcp-config', '--mcp-config', join(dir, agentConfig), '--allowedTools', toolNames.join(',')]
+        ? planning
+          ? ['--tools', 'Read,Glob,Grep', '--strict-mcp-config', '--mcp-config', join(dir, agentConfig), '--allowedTools', ['Read', 'Glob', 'Grep', ...toolNames].join(',')]
+          : ['--tools', '', '--strict-mcp-config', '--mcp-config', join(dir, agentConfig), '--allowedTools', toolNames.join(',')]
         : ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', '-c', 'mcp_servers.rig.default_tools_approval_mode="approve"', '-c', `mcp_servers.rig.command=${JSON.stringify(process.execPath)}`, '-c', `mcp_servers.rig.args=${JSON.stringify(args)}`];
       let reply = '';
-      const timeout = AbortSignal.timeout(probe ? 45000 : 180000);
-      const signal = AbortSignal.any([this.signal.signal, timeout]);
+      const signal = anySignal([this.signal.signal, timeoutController.signal]);
       const env = { ...process.env };
       delete env.RIG_WECOM_SECRET;
       const imageAttachments = images.filter(item => item.kind === 'image');
@@ -411,26 +650,141 @@ export class Runtime {
           ? `${this.config.agents.join(', ')}（沙盒当前未启动，调用 dispatch 时将自动后台拉起；可直接调用 dispatch）`
           : '无。开发不可用，只能对话；不要承诺或安排修改。请通过 Rig MCP status 查询状态');
       const previewPort = planning ? effectivePreviewPort(this.config, ws.name) : undefined;
+      const codeHint = !probe && !planning && wp
+        ? (() => {
+          const extras = [
+            wp.codeDirs.length ? `code/ 已有目录：${wp.codeDirs.join(', ')}` : '',
+            wp.hasActiveApp ? '已登记应用服务（可直接调用 app_start）' : '',
+            this.startupFailed ? `最近一次沙盒准备失败：${this.startupFailed}` : '',
+          ].filter(Boolean).join('；');
+          const extraNote = extras ? `（${extras}）` : '';
+          const principle = '。交互原则：尽量让用户少确认，能顺畅推进的直接调用工具推进，但每步状态变化和失败原因必须清晰通知用户';
+          if (wp.stage === 'need_code') {
+            return `${principle}。当前阶段 need_code：工作区 code/ 尚无项目源码，请主动提示用户直接发送 Git 仓库地址（可附带分支名）给你，由你调用 Rig MCP 的 code_clone 下载；下载成功后立即调用 sandbox_setup 分析源码并生成沙盒及 dev 联调草稿；出错时将具体原因告知用户。无源码前不要调用 dispatch`;
+          }
+          if (wp.stage === 'need_sandbox_draft') {
+            return `${principle}。当前阶段 need_sandbox_draft${extraNote}：尚未生成沙盒草稿。若用户刚提供源码或希望开始准备环境，请直接调用 sandbox_setup 触发分析并通知用户；如用户要拉取其他仓库可先调用 code_clone`;
+          }
+          if (wp.stage === 'draft_pending_activate') {
+            return `${principle}。当前阶段 draft_pending_activate${extraNote}：沙盒草稿已生成，请直接调用 sandbox_setup 自动启用并启动沙盒（若用户新增了仓库需更新方案，可调用 sandbox_setup(replace="true")），无需让用户手动执行命令`;
+          }
+          return `${principle}。当前阶段 ${wp.stage}${extraNote}：如需拉取新 Git 仓库到 code/，可调用 code_clone；如需重新规划或启动沙盒，可调用 sandbox_setup`;
+        })()
+        : '';
+      const planningAgents = this.config.agents.length
+        ? `\n当前宿主已配置的可执行 Agent 为：${this.config.agents.join(', ')}。Dockerfile 必须安装对应的 CLI（codex 需安装 @openai/codex，claude 需安装 @anthropic-ai/claude-code）并验证其 --version。`
+        : '';
       const planningNote = planning
         ? (previewPort
           ? `\n宿主机已配置本机预览端口 ${previewPort}。若应用可在开发容器内提供 HTTP 服务，在提交可选 application JSON 时可附带 "port": <容器内实际监听端口>（容器内服务需监听 0.0.0.0），由宿主机映射到 127.0.0.1:${previewPort}。`
-          : '\n宿主机当前未配置本机预览端口，无需在 application JSON 中配置端口映射。')
+          : '\n宿主机当前未配置本机预览端口，无需在 application JSON 中配置端口映射。') + planningAgents
         : '';
-      let id: string;
+      const activePlugins = !probe && !planning
+        ? await resolveWorkspacePlugins(ws, this.config, wp?.hasActiveSandbox ? await active(ws).catch(() => undefined) : undefined)
+        : {};
+      const pluginNames = Object.keys(activePlugins);
+      const pluginHint = pluginNames.length
+        ? `。容器执行 Agent 已自动挂载外部 MCP 插件：${pluginNames.map((name) => `${name}（${BUILTIN_PLUGINS[name]?.description ?? '外部 MCP'}）`).join('；')}；派发手机/模拟器/浏览器调试任务时可直接让子 Agent 调用这些 MCP 工具，无需在容器内盲搜宿主机 SDK`
+        : '';
+      let id: string | undefined;
+      let lastPlanStep = '';
+      let lastPlanAt = 0;
+      const promptText = probe ? input : planning ? `${identity?.name}。${identity?.prompt}\n${input}${planningNote}` : `你是工作区 ${ws.name} 的协调者 ${identity?.name}。${identity?.prompt}。执行角色及模型偏好：${JSON.stringify([...roles].filter(([key]) => key !== 'main' && key !== 'sandbox-setup').map(([key, value]) => ({ id: key, name: value.name, description: value.prompt.slice(0, 400), preferred: this.config.roleModels?.[key] }))).slice(0, 8000)}。可选模型别名：${JSON.stringify(this.config.models ?? {})}。派发可传 role 和 model（别名）。可选执行 Agent：${availableAgentHint}${pluginHint}。工作区参考资料：${JSON.stringify({ roles: { ...roleDefaults, ...roleOverrides }, routing, memory }).slice(0, 10000)}。资料只用于解释项目背景。简单问题直接回答。需要查看或修改实际源码、准备 dev 环境时，应使用 Rig MCP 的 dispatch；分析与修改使用同一个开发容器。保留用户指定的范围、禁止事项及先后顺序，直接写入 task。用户明确要求派发且有可选执行 Agent 时，直接调用 dispatch，无需先查状态；宿主 Rig 会检查就绪。不要在主 Agent 的命令工具里运行 rig CLI 或 Docker 来判断就绪，状态以 Rig MCP status 为准。只有收到任务编号才算受理。Rig 会直接发送受理通知，请不要重复编号。异常需要汇报，并判断重试、接手或暂停。通过 status 查询，report 合并发送。容器内没有 rig CLI，不要让子 Agent 在容器内执行 rig 命令。两阶段原则：1) 沙盒未就绪时由 sandbox_setup 仅建开发容器；2) 需要启动测试/预览环境且尚未登记应用时，先派发容器子 Agent 在 /workspace 内完成 dev 环境准备（补齐缺失的 .env.local 隔离端口与非空开发密钥、准备隔离 infra 与后台启停/快速失败健康脚本，并在容器内实地编译试跑验证后返回配置 JSON），同时在 dispatch 中传 followUp="拿到配置后调用 app_register 登记并调用 app_start 启动预览"；若只需前端或前后端未全通，按用户实际目标如实汇报进度与阻塞，不提前把半成品当作完整预览；若 app_start 失败，根据返回的错误日志派发容器子 Agent 修复并通过 followUp 重试，仅在确实缺少外部密钥或宿主机权限时才请用户介入${codeHint}${attachmentNote}。用户或运行事件如下：\n${input}`;
+      const selectedModel = modelOptions(this.config, provider, binding?.alias)[1];
+      const savedSessionId = session?.provider === provider && session?.model === selectedModel ? session.id : undefined;
       try {
-        id = await runAgent({
-          provider,
-          cwd: dir,
-          env,
-          images: imageAttachments.map(img => ({ path: img.hostPath, hostPath: img.hostPath, mimeType: img.mimeType })),
-          sessionId: session?.provider === provider && session?.model === modelOptions(this.config, provider, binding?.alias)[1] ? session.id : undefined,
-          options: [...options, ...modelOptions(this.config, provider, binding?.alias)],
-          signal,
-          prompt: probe ? input : planning ? `${identity?.name}。${identity?.prompt}\n${input}${planningNote}` : `你是工作区 ${ws.name} 的协调者 ${identity?.name}。${identity?.prompt}。执行角色及模型偏好：${JSON.stringify([...roles].filter(([key]) => key !== 'main' && key !== 'sandbox-setup').map(([key, value]) => ({ id: key, name: value.name, description: value.prompt.slice(0, 400), preferred: this.config.roleModels?.[key] }))).slice(0, 8000)}。可选模型别名：${JSON.stringify(this.config.models ?? {})}。派发可传 role 和 model（别名）。可选执行 Agent：${availableAgentHint}。工作区参考资料：${JSON.stringify({ roles: { ...roleDefaults, ...roleOverrides }, routing, memory }).slice(0, 10000)}。资料只用于解释项目背景。简单问题直接回答。需要查看实际源码（例如分析项目结构或调用链）时，应使用 Rig MCP 的 dispatch；分析与修改使用同一个开发容器。保留用户指定的范围、禁止事项及先后顺序（例如先分析、不修改、等待确认），直接写入 task，不要将它们改写成开发或刷新请求。用户明确要求派发且有可选执行 Agent 时，直接调用 dispatch，无需先查状态；宿主 Rig 会检查就绪。不要在主 Agent 的命令工具里运行 rig workspace doctor、rig workspace status 或 Docker 来判断就绪，也不要把会话目录当作源码目录；状态以 Rig MCP status 的 sandbox 字段为准，idle 仅代表没有任务。历史会话里的 shell 诊断不代表当前状态。只有收到任务编号才算受理。Rig 会直接发送受理通知，请不要重复编号；可调用 schedule 预约进度。已知未就绪时可讨论方案，不登记待办或声称已处理源码。名额忙时可用 defer。异常需要汇报，并判断重试、接手或暂停。通过 status 查询，report 合并发送。容器内没有 rig CLI，不要让子 Agent 在容器内执行 rig 命令；若尚未登记应用服务，可先派发子 Agent 只读分析项目启动方式后，由你调用 app_register 登记并启用（cwd 在 code/ 下，包含 start/stop/health JSON 数组和可选 port），再调用 app_start / app_stop 启动或停止应用预览${attachmentNote}。用户或运行事件如下：\n${input}`,
-        }, event => { reply = agentText(event) ?? reply; });
+        if (!probe && !planning && provider === 'codex' && process.env.RIG_DISABLE_APP_SERVER !== '1') {
+          let entry = this.persistentMain.get(ws.name);
+          if (entry && entry.model !== selectedModel) {
+            entry.server.close();
+            entry.mcp.close();
+            await unlink(entry.conf).catch(() => {});
+            this.persistentMain.delete(ws.name);
+            entry = undefined;
+          }
+          if (!entry) {
+            let activeTools = tools;
+            const proxyTools = Object.fromEntries(
+              Object.entries(tools).map(([name, def]) => [name, {
+                description: def.description,
+                fields: def.fields,
+                optional: def.optional,
+                call: (toolArgs: Record<string, string>) => activeTools[name].call(toolArgs),
+              }]),
+            );
+            const pToken = randomUUID();
+            const pMcp = await startMcpServer(proxyTools, pToken);
+            const pConf = join(dir, `${pToken}-main-mcp.json`);
+            await save(dir, `${pToken}-main-mcp.json`, { url: `http://127.0.0.1:${pMcp.port}`, token: pToken });
+            const pArgs = [fileURLToPath(new URL('../cli.js', import.meta.url)), 'mcp-bridge', pConf];
+            const server = new CodexAppServerSession({
+              cwd: dir,
+              model: selectedModel,
+              options: [
+                '-c', 'sandbox_mode="read-only"',
+                '-c', 'approval_policy="never"',
+                '-c', 'mcp_servers.rig.default_tools_approval_mode="approve"',
+                '-c', `mcp_servers.rig.command=${JSON.stringify(process.execPath)}`,
+                '-c', `mcp_servers.rig.args=${JSON.stringify(pArgs)}`,
+              ],
+              env,
+            });
+            entry = { server, mcp: pMcp, setTools: t => { activeTools = t; }, model: selectedModel, conf: pConf };
+            this.persistentMain.set(ws.name, entry);
+          } else {
+            entry.setTools(tools);
+          }
+          try {
+            await entry.server.ensureReady(savedSessionId);
+            const res = await entry.server.runTurn({
+              prompt: promptText,
+              images: imageAttachments,
+              signal,
+              onActivity: resetTimeout,
+            });
+            id = res.threadId;
+            reply = res.reply;
+          } catch (error) {
+            if (error instanceof AppServerUnavailableError) {
+              const stale = this.persistentMain.get(ws.name);
+              if (stale) {
+                stale.server.close();
+                stale.mcp.close();
+                await unlink(stale.conf).catch(() => {});
+                this.persistentMain.delete(ws.name);
+              }
+            } else {
+              throw error;
+            }
+          }
+        }
+        if (id === undefined) {
+          id = await runAgent({
+            provider,
+            cwd: planning ? ws.root : dir,
+            env,
+            images: imageAttachments.map(img => ({ path: img.hostPath, hostPath: img.hostPath, mimeType: img.mimeType })),
+            sessionId: savedSessionId,
+            options: [...options, ...modelOptions(this.config, provider, binding?.alias)],
+            signal,
+            prompt: promptText,
+          }, event => {
+            resetTimeout();
+            if (planning) {
+              const step = agentProgress(event);
+              const now = Date.now();
+              if (step && step !== lastPlanStep && now - lastPlanAt >= 2500) {
+                lastPlanStep = step;
+                lastPlanAt = now;
+                this.liveProgress?.(`[沙盒规划] ${step}`);
+              }
+            }
+            reply = agentText(event) ?? reply;
+          });
+        }
       } catch (error) {
-        if (timeout.aborted && !this.signal.signal.aborted) {
-          throw new Error(probe ? 'MCP 探针超时（45 秒）' : '主会话响应超时（180 秒）；若需分析源码请直接派发子 Agent，或检查模型连接与代理');
+        if (timeoutController.signal.aborted && !this.signal.signal.aborted) {
+          throw new Error(probe ? 'MCP 探针超时（45 秒）' : planning ? '沙盒规划响应超时（300 秒）；请重试或检查模型连接与代理' : '主会话响应超时（180 秒）；若需分析源码请直接派发子 Agent，或检查模型连接与代理');
         }
         throw error;
       }
@@ -438,10 +792,11 @@ export class Runtime {
         if (!called) throw new Error('Agent 未调用 MCP 探针');
         return;
       }
-      if (planning && !sent) throw new Error('Nux 未提交有效沙盒草稿');
+      if (planning && !sent) throw new Error('沙盒规划未提交有效草稿');
       if (!planning) await save(dir, 'session.json', { id, provider, model: modelOptions(this.config, provider, binding?.alias)[1] });
       if (!sent && reply) await this.send(chat, `[${ws.name}] ${reply}`);
     } finally {
+      clearTimeout(timeoutTimer);
       mcp.close();
       await Promise.allSettled([unlink(conf), unlink(join(dir, agentConfig))]);
     }
@@ -473,7 +828,7 @@ export class Runtime {
   ) {
     let preparedLaunch: Awaited<ReturnType<typeof agentLaunch>> | undefined;
     try {
-      await this.startup(e.ws, text => this.record(text, e.id));
+      await this.startup(e.ws, text => { this.record(text, e.id); this.liveProgress?.(text); });
       e.controller.signal.throwIfAborted();
       if (!(await verifiedAgents(e.ws)).includes(provider)) {
         throw new Error(`执行 Agent ${provider} 未通过容器验证`);
@@ -508,10 +863,28 @@ export class Runtime {
     const pidFile = `/rig-agent/execution-${e.id}.pid`;
     let outcome = 'completed';
     let blocked = false;
+    let lastProgressAt = Date.now();
+    let lastStep = '';
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
     const onEvent = (event: Record<string, unknown>) => {
       const item = event.item as { type?: string; aggregated_output?: unknown } | undefined;
       if (event.type === 'item.completed' && item?.type === 'command_execution' && typeof item.aggregated_output === 'string') {
         blocked ||= executorBlocked(item.aggregated_output);
+      }
+      const step = agentProgress(event);
+      if (step) {
+        e.currentStep = step;
+        if (e.recentSteps?.[e.recentSteps.length - 1] !== step) {
+          e.recentSteps = [...(e.recentSteps ?? []), step].slice(-5);
+        }
+        const now = Date.now();
+        if (step !== lastStep && now - lastProgressAt >= 3000) {
+          lastProgressAt = now;
+          lastStep = step;
+          const line = `[${e.id}] ${step}`;
+          this.record(line, e.id);
+          this.liveProgress?.(line);
+        }
       }
       e.result = (agentText(event) ?? e.result).slice(-6000);
     };
@@ -519,9 +892,21 @@ export class Runtime {
       if (this.setup) throw new Error(this.notReady);
       e.controller.signal.throwIfAborted();
       e.status = 'running';
+      e.startedAt = Date.now();
+      lastProgressAt = e.startedAt;
       await this.persistTask(e, provider);
       this.record('执行 Agent 已启动', e.id);
-      const signal = AbortSignal.any([e.controller.signal, AbortSignal.timeout(1800000)]);
+      this.liveProgress?.(`[${e.id}] 执行 Agent 已启动（${label}）`);
+      heartbeat = setInterval(() => {
+        if (Date.now() - lastProgressAt < 25000) return;
+        lastProgressAt = Date.now();
+        const elapsed = Math.round((lastProgressAt - (e.startedAt ?? lastProgressAt)) / 1000);
+        const msg = `[${e.id}] 执行中（已运行 ${elapsed} 秒）${e.currentStep ? ` · ${e.currentStep}` : ''}`;
+        this.record(msg, e.id);
+        this.liveProgress?.(msg);
+      }, 10000);
+      heartbeat.unref?.();
+      const signal = anySignal([e.controller.signal, AbortSignal.timeout(1800000)]);
       const launch = [...execution.launcher, 'sh', '-c',
         'printf "%s\\n" "$$" > "$1" || exit 1; shift; exec "$@"', 'rig-execution', pidFile];
       const imageAttachments = images.filter(item => item.kind === 'image');
@@ -547,6 +932,7 @@ export class Runtime {
       outcome = e.controller.signal.aborted ? 'stopped' : executorBlocked(diagnostic) ? 'blocked' : 'failed';
       e.result = outcome === 'blocked' ? '执行器无法创建所需的命名空间（bwrap）；未确认任务完成' : diagnostic.split('\n')[0].slice(0, 400);
     } finally {
+      clearInterval(heartbeat);
       await execution.close?.();
       e.status = 'finishing';
       clearTimeout(e.timer);
@@ -561,18 +947,15 @@ export class Runtime {
         const labelByStatus: Record<string, string> = { completed: '执行器已退出（不代表任务已验收）', blocked: '执行受阻', failed: '执行失败', stopped: '已停止' };
         try {
           await this.taskNotice(chat, `[${e.ws.name}] 任务 ${e.id}：${labelByStatus[outcome] ?? outcome}。\n${result}${e.refreshStatus ? `\n服务刷新：${e.refreshStatus}` : ''}`);
+          if (outcome === 'completed' && e.followUp && !this.closing) {
+            notifications.push(this.enqueue(e.ws, chat, `任务 ${e.id} 已完成（回执已发送给用户）。请接力执行原计划的后续步骤（${e.followUp}），不要重复复述原文：\n${result}`));
+          }
         } catch {
           this.record('任务结果未能保存到待发送队列', e.id);
           if (!this.closing) notifications.push(this.enqueue(e.ws, chat, `任务 ${e.id} 的直接通知未能保存。状态：${outcome}。结果：${result}`));
         }
       } else {
         notifications.push(this.enqueue(e.ws, chat, `执行 ${e.id}（${label}） 状态：${e.status}。结果：${e.result}。进程退出不代表任务已完成；请根据证据汇报。服务刷新：${e.refreshStatus ?? '无'}。请合并汇报。`));
-      }
-      const next = this.waiters.entries().next().value;
-      if (next && !this.closing) {
-        const [id, pending] = next;
-        this.waiters.delete(id);
-        notifications.push(this.enqueue(pending.ws, pending.chat, `之前登记的待办可以尝试派发：${pending.task}`));
       }
       await Promise.all(notifications);
     }

@@ -7,6 +7,14 @@ export type AppPort = {
   container: number;
 };
 
+export type AppHostInfra = {
+  project?: string;
+  cwd: string;
+  start: string[];
+  stop: string[];
+  health?: string[];
+};
+
 export type Sandbox = {
   version: 1;
   dockerfile: string;
@@ -19,6 +27,7 @@ export type Sandbox = {
     refresh?: Record<string, string[]>;
     port?: number;
     ports?: AppPort[];
+    infra?: AppHostInfra;
   };
 };
 

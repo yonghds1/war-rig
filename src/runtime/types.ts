@@ -1,6 +1,6 @@
 import type { Workspace } from '../sandbox/index.js';
 
-export type Send = (chat: string, text: string) => Promise<void>;
+export type Send = (chat: string, text: string, options?: { images?: string[] }) => Promise<void>;
 
 export type Execution = {
   id: string;
@@ -12,6 +12,10 @@ export type Execution = {
   controller: AbortController;
   status: string;
   result: string;
+  startedAt?: number;
+  currentStep?: string;
+  recentSteps?: string[];
+  followUp?: string;
   timer?: NodeJS.Timeout;
 };
 

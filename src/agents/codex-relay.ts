@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { parse } from 'smol-toml';
 import { EnvHttpProxyAgent, fetch } from 'undici';
+import { anySignal } from '../core/signal.js';
 
 export class AgentConfigError extends Error {}
 const maxBody = 32 * 1024 * 1024;
@@ -59,7 +60,7 @@ export async function startCodexRelay(profile: HostCodex) {
       if (model !== profile.model) { res.writeHead(400).end('Model does not match the authorized host profile'); return; }
       const disconnect = new AbortController();
       res.once('close', () => disconnect.abort());
-      const signal = AbortSignal.any([lifecycle.signal, disconnect.signal]);
+      const signal = anySignal([lifecycle.signal, disconnect.signal]);
       const upstream = await fetch(profile.url, {
         method: 'POST', redirect: 'manual', dispatcher, signal, body,
         headers: { authorization: `Bearer ${profile.key}`, 'content-type': 'application/json', accept: 'text/event-stream, application/json' },

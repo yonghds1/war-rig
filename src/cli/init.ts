@@ -20,27 +20,41 @@ function parseAgents(input: string): Provider[] {
   }))] as Provider[];
 }
 
-async function selectAgents(args: string[]): Promise<Provider[]> {
+async function detectProviders(args: string[]): Promise<Provider[]> {
   const index = args.indexOf('--agents');
   if (index >= 0) return parseAgents(args[index + 1] ?? '');
-  if (!process.stdin.isTTY || !process.stdout.isTTY) return ['codex'];
+  return [...supportedAgents];
+}
+
+async function chooseMainProvider(verified: Provider[], current?: Provider): Promise<Provider> {
+  if (current && verified.includes(current)) return current;
+  if (verified.length === 1 || !process.stdin.isTTY || !process.stdout.isTTY) return verified[0];
   while (true) {
-    const answer = await prompt('探测 Agent（至少选一个，可多选）[1] Codex [2] Claude Code（回车默认 1，同时探测输入 1,2）: ');
-    try { return parseAgents(answer || '1'); }
-    catch (error) { console.error((error as Error).message); }
+    const labels = verified.map((name, idx) => `[${idx + 1}] ${name}`).join(' ');
+    const answer = (await prompt(`选择主 Agent ${labels}（回车默认 1）: `)).trim();
+    if (!answer) return verified[0];
+    const index = Number(answer);
+    if (Number.isInteger(index) && index >= 1 && index <= verified.length) return verified[index - 1];
+    const byName = verified.find(name => name === answer.toLowerCase());
+    if (byName) return byName;
+    console.error(`请输入 1-${verified.length} 或 Agent 名称`);
   }
 }
 
 export async function handleInitOrDoctor(command: 'init' | 'doctor', args: string[], settings: Config) {
   await mkdir(home, { recursive: true, mode: 0o700 });
-  const providers = command === 'init' ? await selectAgents(args) : supportedAgents;
+  const providers = command === 'init' ? await detectProviders(args) : supportedAgents;
   if (command === 'init') console.log(`正在探测 ${providers.join(', ')}`);
   const results = await Promise.all(providers.map(async provider => {
     try {
       const { stdout } = await execute(provider, ['--version'], { timeout: 5000 });
       console.log(`${provider}: ${stdout.trim()}`);
       return provider;
-    } catch { console.error(`${provider}: ${command === 'init' ? '无头调用或版本检查失败' : '版本检查失败'}`); }
+    } catch {
+      if (command === 'doctor' || args.includes('--agents')) {
+        console.error(`${provider}: ${command === 'init' ? '无头调用或版本检查失败' : '版本检查失败'}`);
+      }
+    }
   }));
   const available = results.filter((provider): provider is Provider => provider !== undefined);
   if (!available.length) throw new Error('未找到可用 Agent');
@@ -60,7 +74,8 @@ export async function handleInitOrDoctor(command: 'init' | 'doctor', args: strin
     const verified = checks.filter((provider): provider is Provider => provider !== undefined);
     if (!verified.length) throw new Error('没有 Agent 通过 MCP 验证，请检查 CLI 配置后重试');
     settings.mainVerified = verified;
-    settings.main = settings.main && verified.includes(settings.main) ? settings.main : verified[0];
+    settings.main = await chooseMainProvider(verified, settings.main);
+    console.log(`主 Agent：${settings.main}（可用 rig main <agent> 切换）`);
     if (settings.reuseHostCodex === undefined && verified.includes('codex') && await hostCodex().then(() => true, () => false)) {
       settings.reuseHostCodex = true;
       console.log('已默认启用宿主 Codex 模型连接复用（可用 rig codex reuse-host off 关闭）');

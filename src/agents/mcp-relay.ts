@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { pipeline } from 'node:stream/promises';
 import { EnvHttpProxyAgent, fetch as undiciFetch } from 'undici';
 import type { McpServerConfig } from '../core/config.js';
+import { anySignal } from '../core/signal.js';
 
 export const mcpRelayKey = 'RIG_INTERNAL_MCP_TOKEN';
 const MAX_BODY = 4 * 1024 * 1024;
@@ -148,7 +149,7 @@ export async function startMcpRelay(servers: Record<string, McpServerConfig>) {
       const body = Buffer.concat(chunks);
       const disconnect = new AbortController();
       res.once('close', () => disconnect.abort());
-      const signal = AbortSignal.any([lifecycle.signal, disconnect.signal]);
+      const signal = anySignal([lifecycle.signal, disconnect.signal]);
 
       const target = servers[name];
       if ('url' in target) {

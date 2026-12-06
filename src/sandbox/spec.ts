@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { copyFile, lstat, mkdir, realpath, stat } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { DEFAULT_PREVIEW_PORT, home, read, save } from '../core/config.js';
@@ -51,8 +51,7 @@ export async function activate(ws: Workspace) {
 
 export async function activateApplication(ws: Workspace) {
   await active(ws);
-  // Prefer the maintainer's configuration; the Nux draft never writes to dev/app.json.
-  for (const path of ['dev/app.json', '.rig/sandbox/app.draft.json', '.rig/sandbox/sandbox.json', '.rig/sandbox.json']) {
+  for (const path of ['dev/app.json', '.rig/sandbox/sandbox.json', '.rig/sandbox.json']) {
     let file: string;
     try { file = await confined(ws.root, path); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
@@ -101,12 +100,27 @@ export async function validateApplication(ws: Workspace, app: Sandbox['app']) {
       if (!Array.isArray(app.ports) || app.ports.some(item => !item || typeof item !== 'object' || !validPort(item.container) || (item.host !== undefined && !validPort(item.host)))) {
         throw new Error('应用端口映射 ports 格式无效');
       }
+      if (app.ports.length > 1 && app.ports.some(item => item.host === undefined)) {
+        throw new Error('多端口映射 ports 超过 1 项时，请为每项显式指定宿主机端口 host');
+      }
       const hosts = app.ports.map(item => item.host).filter((host): host is number => host !== undefined);
       if (new Set(hosts).size !== hosts.length) throw new Error('应用端口映射中宿主机端口不能重复');
     }
     if (!(await stat(await confined(ws.root, app.cwd))).isDirectory()) throw new Error('应用执行路径必须是目录');
     for (const command of [app.start, app.stop, app.health, ...Object.values(app.refresh ?? {})]) {
       if (!validCommand(command)) throw new Error('应用命令必须为非空参数数组');
+    }
+    if (app.infra !== undefined) {
+      if (!app.infra || typeof app.infra !== 'object' || Array.isArray(app.infra)) {
+        throw new Error('应用宿主基础设施 infra 格式无效');
+      }
+      if (!(await stat(await confined(ws.root, app.infra.cwd))).isDirectory()) {
+        throw new Error('应用宿主基础设施 infra.cwd 必须是工作区内的目录');
+      }
+      if (!validCommand(app.infra.start) || !validCommand(app.infra.stop) ||
+          (app.infra.health !== undefined && !validCommand(app.infra.health))) {
+        throw new Error('应用宿主基础设施 infra 命令必须为非空参数数组');
+      }
     }
   }
 }
@@ -163,4 +177,95 @@ export async function assertUnprotected(ws: Workspace, spec: Sandbox) {
     }
     throw new Error(`开发容器启动受阻。请将 ${path} 排除在工作区挂载范围外`);
   }
+}
+
+export async function inspectCodeDir(ws: Workspace): Promise<{ exists: boolean; hasCode: boolean; entries: string[] }> {
+  const path = join(ws.root, 'code');
+  const info = await lstat(path).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (!info) return { exists: false, hasCode: false, entries: [] };
+  if (!info.isDirectory()) throw new Error('code/ 必须是实际目录');
+  const dir = await confined(ws.root, 'code');
+  const entries = (await readdir(dir)).filter(name => name !== '.DS_Store' && name !== '.gitkeep');
+  return { exists: true, hasCode: entries.length > 0, entries };
+}
+
+function validateGitUrl(raw: string) {
+  const url = raw.trim();
+  if (!url || url.startsWith('-') || /[\r\n\0]/.test(url)) {
+    throw new Error('Git 仓库地址无效');
+  }
+  if (/^file:\/\//i.test(url) || url.startsWith('/') || url.startsWith('.')) {
+    throw new Error('仅支持远程 Git 仓库地址');
+  }
+  return url;
+}
+
+function validateGitBranch(raw: string) {
+  const branch = raw.trim();
+  if (!branch) return undefined;
+  if (branch.startsWith('-') || /[\r\n\0]/.test(branch)) {
+    throw new Error(`Git 分支名无效：${branch}`);
+  }
+  return branch;
+}
+
+function resolveCloneDir(url: string, rawDir?: string) {
+  const explicit = rawDir?.trim();
+  const candidate = explicit || url.replace(/\/+$/, '').split(/[/:]/).pop()?.replace(/\.git$/i, '') || '';
+  if (!candidate || candidate === '.' || candidate === '..' || !/^[a-zA-Z0-9._-]+$/.test(candidate)) {
+    throw new Error('无法确定有效的目标目录名，请明确指定仅包含字母、数字、点、下划线或短横线的目录名');
+  }
+  return candidate;
+}
+
+export async function cloneCodeRepo(
+  ws: Workspace,
+  options: { url: string; branch?: string; dir?: string },
+): Promise<{ dir: string; branch?: string }> {
+  const url = validateGitUrl(options.url);
+  const branch = options.branch ? validateGitBranch(options.branch) : undefined;
+  const targetDir = resolveCloneDir(url, options.dir);
+  const codePath = join(ws.root, 'code');
+  const existingCode = await lstat(codePath).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (!existingCode) {
+    await mkdir(codePath, { recursive: true });
+  }
+  const root = await codeRoot(ws);
+  const targetPath = join(root, targetDir);
+  const targetExists = await lstat(targetPath).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  });
+  if (targetExists) {
+    throw new Error(`目标目录 code/${targetDir} 已存在，请更换目录名或先清理后再试`);
+  }
+  const cloneTimeoutMs = 600_000;
+  const args = ['clone', ...(branch ? ['--branch', branch] : []), '--', url, targetPath];
+  try {
+    await execute('git', args, {
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      timeout: cloneTimeoutMs,
+    });
+  } catch (error) {
+    await rm(targetPath, { recursive: true, force: true }).catch(() => {});
+    const err = error as Error & { stderr?: string; killed?: boolean; signal?: string; code?: string | number };
+    const detail = (err.stderr || err.message || '未知错误')
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(Boolean)
+      .slice(-4)
+      .join(' | ')
+      .slice(0, 400);
+    if (err.killed || err.signal === 'SIGTERM' || err.code === 'ETIMEDOUT') {
+      throw new Error(`Git 克隆超时（超过 ${cloneTimeoutMs / 1000} 秒，可能仓库较大或网络较慢）${detail ? `：${detail}` : ''}`);
+    }
+    throw new Error(`Git 克隆失败：${detail || '未知错误'}`);
+  }
+  return { dir: targetDir, branch };
 }

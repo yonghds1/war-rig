@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { config, effectivePreviewPort, type Config } from '../core/config.js';
+import { anySignal } from '../core/signal.js';
 import {
   active,
   assertUnprotected,
@@ -45,7 +46,10 @@ export async function assertCurrentImage(ws: Workspace, containerImage: string |
   const fingerprint = imageConfig?.Labels?.[buildLabel];
   if (fingerprint && /^[a-f0-9]{64}$/.test(fingerprint)) {
     const current = createHash('sha256').update(await readFile(join(stateDir(ws), 'Dockerfile'))).digest('hex');
-    if (current !== fingerprint) throw new EnvironmentMismatch('已启用的 Dockerfile 与镜像不一致；请停止工作区后执行 rig workspace rebuild');
+    if (current !== fingerprint) {
+      if (!containerImage) return false;
+      throw new EnvironmentMismatch('已启用的 Dockerfile 与镜像不一致；请停止工作区后执行 rig workspace rebuild');
+    }
   } else detail?.('现有镜像没有构建指纹；沿用旧安装，执行 rebuild 后可校验版本');
   if (containerImage && id !== containerImage) throw new EnvironmentMismatch('容器使用的镜像不是当前工作区镜像；请停止工作区后执行 rig workspace rebuild');
   return true;
@@ -122,6 +126,8 @@ export async function prepare(ws: Workspace, options: PrepareOptions = {}) {
     await assertCurrentImage(ws, containerImage, detail);
     await assertNativePolicy(ws, name, policy);
     await assertPortBindings(name, ports);
+    await mkdir(join(stateDir(ws), 'agent-home'), { recursive: true, mode: 0o700 });
+    await ensureMavenSettings(ws, await detectMirrors(signal));
     phase?.('正在检查或启动已有开发容器');
     if (!(await running(ws))) await execute('docker', ['start', name], { signal });
     return;
@@ -134,6 +140,8 @@ export async function prepare(ws: Workspace, options: PrepareOptions = {}) {
   phase?.('正在创建并启动开发容器');
   signal?.throwIfAborted();
   await mkdir(join(stateDir(ws), 'agent-home'), { recursive: true, mode: 0o700 });
+  const mirrors = await detectMirrors(signal);
+  await ensureMavenSettings(ws, mirrors);
   await execute('docker', ['run', '-d', '--name', name, '--init', '--add-host', 'host.docker.internal:host-gateway',
     '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
     ...(policy ? ['--security-opt', `seccomp=${nativeProfile}`] : []),
@@ -159,13 +167,159 @@ function buildStep(line: string) {
   if (label) return `Docker #${number} ${label}`;
 }
 
+export interface MirrorDecision {
+  npmRegistry?: string;
+  pipIndex?: string;
+  aptMirror: boolean | string;
+  mavenCentralMirror: boolean | string;
+}
+
+interface MirrorCandidate {
+  value?: string;
+  url: string;
+}
+
+async function probeUrlLatency(url: string, cancellation?: AbortSignal): Promise<number | undefined> {
+  const start = performance.now();
+  const timeout = AbortSignal.timeout(2000);
+  const signal = cancellation ? anySignal([cancellation, timeout]) : timeout;
+  try {
+    const res = await fetch(url, { method: 'HEAD', signal });
+    await res.body?.cancel();
+    if (!res.ok) return undefined;
+    return performance.now() - start;
+  } catch {
+    return undefined;
+  }
+}
+
+async function pickFastestMirror(candidates: MirrorCandidate[], cancellation?: AbortSignal): Promise<string | undefined> {
+  const results = await Promise.all(
+    candidates.map(async candidate => ({
+      value: candidate.value,
+      latency: await probeUrlLatency(candidate.url, cancellation),
+    })),
+  );
+  let best: { value?: string; latency: number } | undefined;
+  for (const item of results) {
+    if (item.latency !== undefined && (!best || item.latency < best.latency)) {
+      best = { value: item.value, latency: item.latency };
+    }
+  }
+  return best?.value;
+}
+
+export async function detectMirrors(cancellation?: AbortSignal): Promise<MirrorDecision> {
+  if (process.env.RIG_FORCE_MIRROR === '1') {
+    return {
+      npmRegistry: 'https://registry.npmmirror.com',
+      pipIndex: 'https://pypi.tuna.tsinghua.edu.cn/simple',
+      aptMirror: 'https://mirrors.aliyun.com',
+      mavenCentralMirror: 'https://maven.aliyun.com/repository/public',
+    };
+  }
+  if (process.env.RIG_SKIP_MIRROR_PROBE === '1') {
+    return { aptMirror: false, mavenCentralMirror: false };
+  }
+  const [npmRegistry, pipIndex, aptMirror, mavenMirror] = await Promise.all([
+    pickFastestMirror([
+      { url: 'https://registry.npmjs.org/pnpm' },
+      { value: 'https://registry.npmmirror.com', url: 'https://registry.npmmirror.com/pnpm' },
+      { value: 'https://mirrors.cloud.tencent.com/npm', url: 'https://mirrors.cloud.tencent.com/npm/pnpm' },
+    ], cancellation),
+    pickFastestMirror([
+      { url: 'https://pypi.org/simple/' },
+      { value: 'https://pypi.tuna.tsinghua.edu.cn/simple', url: 'https://pypi.tuna.tsinghua.edu.cn/simple/' },
+      { value: 'https://mirrors.aliyun.com/pypi/simple', url: 'https://mirrors.aliyun.com/pypi/simple/' },
+    ], cancellation),
+    pickFastestMirror([
+      { url: 'https://deb.debian.org/debian/dists/bookworm/Release' },
+      { value: 'https://mirrors.aliyun.com', url: 'https://mirrors.aliyun.com/debian/dists/bookworm/Release' },
+      { value: 'https://mirrors.tuna.tsinghua.edu.cn', url: 'https://mirrors.tuna.tsinghua.edu.cn/debian/dists/bookworm/Release' },
+    ], cancellation),
+    pickFastestMirror([
+      { url: 'https://repo.maven.apache.org/maven2/' },
+      { value: 'https://maven.aliyun.com/repository/public', url: 'https://maven.aliyun.com/repository/public/' },
+      { value: 'https://mirrors.cloud.tencent.com/nexus/repository/maven-public', url: 'https://mirrors.cloud.tencent.com/nexus/repository/maven-public/' },
+    ], cancellation),
+  ]);
+  return {
+    ...(npmRegistry ? { npmRegistry } : {}),
+    ...(pipIndex ? { pipIndex } : {}),
+    aptMirror: aptMirror ?? false,
+    mavenCentralMirror: mavenMirror ?? false,
+  };
+}
+
+export function prepareBuildDockerfile(raw: string, mirrors: MirrorDecision): string {
+  if (!/^\s*FROM\s+(?!scratch\b)/im.test(raw)) return raw;
+  const envParts = [
+    'NPM_CONFIG_FETCH_TIMEOUT=30000',
+    'NPM_CONFIG_FETCH_RETRIES=1',
+    'PIP_DEFAULT_TIMEOUT=30',
+  ];
+  if (mirrors.npmRegistry && !/\bNPM_CONFIG_REGISTRY\s*=/.test(raw)) {
+    envParts.push(`NPM_CONFIG_REGISTRY=${mirrors.npmRegistry}`);
+  }
+  if (mirrors.pipIndex && !/\bPIP_INDEX_URL\s*=/.test(raw)) {
+    envParts.push(`PIP_INDEX_URL=${mirrors.pipIndex}`);
+  }
+  const envLine = `ENV ${envParts.join(' ')}`;
+  const aptBase = typeof mirrors.aptMirror === 'string'
+    ? mirrors.aptMirror
+    : mirrors.aptMirror ? 'https://mirrors.aliyun.com' : undefined;
+  const aptLine = aptBase && /\bapt-get\b/i.test(raw)
+    ? `RUN (sed -i 's|https\\?://deb.debian.org|${aptBase}|g; s|https\\?://security.debian.org|${aptBase}|g; s|https\\?://archive.ubuntu.com|${aptBase}|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2>/dev/null || true)`
+    : undefined;
+  const lines = raw.split(/\r?\n/);
+  const out: string[] = [];
+  for (const line of lines) {
+    out.push(line);
+    if (/^\s*FROM\s+(?!scratch\b)\S+/i.test(line)) {
+      out.push(envLine);
+      if (aptLine) out.push(aptLine);
+    }
+  }
+  return out.join('\n');
+}
+
+export async function ensureMavenSettings(ws: Workspace, mirrors: MirrorDecision) {
+  const mavenUrl = typeof mirrors.mavenCentralMirror === 'string'
+    ? mirrors.mavenCentralMirror
+    : mirrors.mavenCentralMirror ? 'https://maven.aliyun.com/repository/public' : undefined;
+  if (!mavenUrl) return;
+  const m2Dir = join(stateDir(ws), 'agent-home', '.m2');
+  await mkdir(m2Dir, { recursive: true, mode: 0o700 });
+  const settingsXml = [
+    '<settings>',
+    '  <mirrors>',
+    '    <mirror>',
+    '      <id>rig-mirror-central</id>',
+    '      <mirrorOf>central</mirrorOf>',
+    '      <name>Rig Fastest Maven Central</name>',
+    `      <url>${mavenUrl}</url>`,
+    '    </mirror>',
+    '  </mirrors>',
+    '</settings>',
+    '',
+  ].join('\n');
+  await writeFile(join(m2Dir, 'settings.xml'), settingsXml, { mode: 0o600, flag: 'wx' }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EEXIST') throw error;
+  });
+}
+
 export async function build(ws: Workspace, detail?: Progress, cancellation?: AbortSignal) {
   const context = await mkdtemp(join(tmpdir(), 'rig-build-'));
   const timeout = AbortSignal.timeout(900000);
-  const signal = cancellation ? AbortSignal.any([cancellation, timeout]) : timeout;
+  const signal = cancellation ? anySignal([cancellation, timeout]) : timeout;
   try {
     const dockerfile = await readFile(join(stateDir(ws), 'Dockerfile'));
-    await writeFile(join(context, 'Dockerfile'), dockerfile);
+    const mirrors = await detectMirrors(signal);
+    const preparedDockerfile = prepareBuildDockerfile(dockerfile.toString('utf8'), mirrors);
+    if (mirrors.npmRegistry || mirrors.pipIndex || mirrors.aptMirror) {
+      detail?.(`已自动启用构建加速源（${[mirrors.npmRegistry && 'npm', mirrors.pipIndex && 'pip', mirrors.aptMirror && 'apt'].filter(Boolean).join('/')}）`);
+    }
+    await writeFile(join(context, 'Dockerfile'), preparedDockerfile);
     const fingerprint = createHash('sha256').update(dockerfile).digest('hex');
     signal.throwIfAborted();
     const child = spawn('docker', ['build', '--progress=plain', '--label', `${buildLabel}=${fingerprint}`, '-t', image(ws), context], {
@@ -206,6 +360,58 @@ export async function build(ws: Workspace, detail?: Progress, cancellation?: Abo
   }
 }
 
+function formatCommandError(label: string, error: unknown) {
+  const err = error as Error & { stderr?: string; stdout?: string };
+  const combined = [err.stderr?.trim(), err.stdout?.trim()].filter(Boolean).join('\n');
+  const raw = combined || err.message || '未知错误';
+  const detail = raw
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean)
+    .slice(-15)
+    .join(' | ')
+    .slice(0, 1500);
+  return new Error(`${label}：${detail || '未知错误'}`);
+}
+
+async function runHostInfra(ws: Workspace, infra: NonNullable<NonNullable<import('./types.js').Sandbox['app']>['infra']>, action: 'start' | 'stop' | 'health') {
+  const command = infra[action];
+  if (!command) return;
+  const cwd = await confined(ws.root, infra.cwd);
+  try {
+    await execute(command[0], command.slice(1), { cwd, timeout: 300_000 });
+  } catch (error) {
+    throw formatCommandError(`宿主机基础设施 ${action} 失败`, error);
+  }
+}
+
+async function connectContainerToInfraNetworks(ws: Workspace, project: string) {
+  try {
+    const { stdout: idsOut } = await execute('docker', ['ps', '-q', '--filter', `label=com.docker.compose.project=${project}`], { timeout: 5000 });
+    const ids = idsOut.split(/\s+/).map(s => s.trim()).filter(Boolean);
+    if (!ids.length) return;
+    const { stdout: netsOut } = await execute(
+      'docker',
+      ['inspect', '-f', '{{range $k, $_ := .NetworkSettings.Networks}}{{$k}} {{end}}', ...ids],
+      { timeout: 5000 },
+    );
+    const networks = new Set(
+      netsOut.split(/\s+/).map(s => s.trim()).filter(name => name && !['bridge', 'host', 'none'].includes(name)),
+    );
+    const target = container(ws);
+    for (const net of networks) {
+      await execute('docker', ['network', 'connect', net, target], { timeout: 5000 }).catch(error => {
+        const msg = String((error as { stderr?: string }).stderr ?? error);
+        if (!/already exists|already connected/i.test(msg)) {
+          throw error;
+        }
+      });
+    }
+  } catch {
+    // Non-fatal: host.docker.internal mapped ports remain available as fallback.
+  }
+}
+
 export async function app(ws: Workspace, operation: 'start' | 'stop' | 'health' | 'refresh', service?: string) {
   const configured = (await active(ws)).app;
   if (!configured) {
@@ -219,13 +425,48 @@ export async function app(ws: Workspace, operation: 'start' | 'stop' | 'health' 
   const cwd = await confined(ws.root, configured.cwd);
   const source = await codeRoot(ws);
   const appPath = await confined(source, relative(source, cwd));
-  if (operation === 'start') await prepare(ws);
-  else if (!(await running(ws))) {
-    if (operation === 'stop') return;
+  if (operation === 'start') {
+    if (configured.infra) {
+      await runHostInfra(ws, configured.infra, 'start');
+      await runHostInfra(ws, configured.infra, 'health');
+    }
+    await prepare(ws);
+    if (configured.infra) {
+      await connectContainerToInfraNetworks(ws, configured.infra.project ?? `rig-${ws.name}-infra`);
+    }
+  } else if (!(await running(ws))) {
+    if (operation === 'stop') {
+      if (configured.infra) await runHostInfra(ws, configured.infra, 'stop').catch(() => {});
+      return;
+    }
     throw new Error('开发容器未运行');
   }
-  await execute('docker', ['exec', '--workdir', join('/workspace', relative(source, appPath)),
-    container(ws), ...command], { timeout: 900000 });
+  if (operation === 'health' && configured.infra) {
+    await runHostInfra(ws, configured.infra, 'health');
+  }
+  try {
+    await execute('docker', ['exec', '--workdir', join('/workspace', relative(source, appPath)),
+      container(ws), ...command], { timeout: 900000 });
+  } catch (error) {
+    throw formatCommandError(`容器应用 ${operation} 失败`, error);
+  } finally {
+    if (operation === 'stop' && configured.infra) {
+      await runHostInfra(ws, configured.infra, 'stop').catch(() => {});
+    }
+  }
+}
+
+export async function cleanApp(ws: Workspace) {
+  const configured = (await active(ws).catch(() => undefined))?.app;
+  if (configured) {
+    await app(ws, 'stop').catch(() => {});
+  }
+  const project = configured?.infra?.project ?? `rig-${ws.name}-infra`;
+  const infraCwd = configured?.infra ? await confined(ws.root, configured.infra.cwd).catch(() => ws.root) : ws.root;
+  await execute('docker', ['compose', '--project-name', project, 'down', '-v', '--remove-orphans'], {
+    cwd: infraCwd,
+    timeout: 120_000,
+  }).catch(() => {});
 }
 
 export async function refresh(ws: Workspace, service: string) {

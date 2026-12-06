@@ -40,6 +40,63 @@ export function agentText(event: Record<string, unknown>): string | undefined {
   if (event.type === 'result' && typeof event.result === 'string') return event.result;
 }
 
+function compactProgress(text: string, max = 72): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  return normalized.length > max ? `${normalized.slice(0, max - 3)}...` : normalized;
+}
+
+function stripShellPrefix(cmd: string): string {
+  return cmd.replace(/^\/?(?:usr\/)?bin\/(?:ba)?sh\s+-[a-z]*c\s+(['"]?)/i, '').replace(/['"]$/, '');
+}
+
+export function agentProgress(event: Record<string, unknown>): string | undefined {
+  const item = event.item as {
+    type?: string;
+    command?: unknown;
+    exit_code?: unknown;
+    tool?: unknown;
+    name?: unknown;
+  } | undefined;
+  if (event.type === 'item.started' && item) {
+    if (item.type === 'command_execution' && typeof item.command === 'string') {
+      return `正在执行: ${compactProgress(stripShellPrefix(item.command))}`;
+    }
+    if (item.type === 'mcp_tool_call') {
+      const name = typeof item.tool === 'string' ? item.tool : typeof item.name === 'string' ? item.name : 'mcp';
+      return `调用工具: ${name}`;
+    }
+  }
+  if (event.type === 'item.completed' && item) {
+    if (item.type === 'file_change') return '已修改工作区文件';
+    if (item.type === 'command_execution' && typeof item.exit_code === 'number' && item.exit_code !== 0) {
+      const cmd = typeof item.command === 'string' ? compactProgress(stripShellPrefix(item.command), 52) : '';
+      return `命令退出(${item.exit_code})${cmd ? `: ${cmd}` : ''}`;
+    }
+  }
+  if (event.type === 'assistant') {
+    const content = (event.message as { content?: unknown } | undefined)?.content;
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue;
+        const tool = block as { type?: string; name?: unknown; input?: Record<string, unknown> };
+        if (tool.type !== 'tool_use' || typeof tool.name !== 'string') continue;
+        const input = tool.input ?? {};
+        if (tool.name === 'Bash' && typeof input.command === 'string') {
+          return `正在执行: ${compactProgress(input.command)}`;
+        }
+        if ((tool.name === 'Edit' || tool.name === 'Write' || tool.name === 'MultiEdit') && typeof input.file_path === 'string') {
+          return `修改文件: ${compactProgress(input.file_path, 60)}`;
+        }
+        if ((tool.name === 'Read' || tool.name === 'Grep' || tool.name === 'Glob')) {
+          const target = typeof input.file_path === 'string' ? input.file_path : typeof input.pattern === 'string' ? input.pattern : '';
+          return target ? `查看: ${compactProgress(target, 60)}` : `调用工具: ${tool.name}`;
+        }
+        return `调用工具: ${tool.name}`;
+      }
+    }
+  }
+}
+
 function parseEvent(line: string): Record<string, unknown> | undefined {
   try {
     const value: unknown = JSON.parse(line);
@@ -90,6 +147,8 @@ export async function runAgent(request: AgentRequest,
     child.once('close', resolve);
   });
   let diagnostic = '';
+  let eventError = '';
+  let rawOut = '';
   let sessionId = request.sessionId;
   let failed = false;
   child.stderr.setEncoding('utf8').on('data', (text: string) => {
@@ -101,12 +160,23 @@ export async function runAgent(request: AgentRequest,
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     for await (const line of lines) {
       const event = parseEvent(line);
-      if (!event) continue;
+      if (!event) {
+        if (line.trim()) rawOut = `${rawOut}\n${line.trim()}`.slice(-1024);
+        continue;
+      }
       if (request.provider === 'codex' && event.type === 'thread.started' && typeof event.thread_id === 'string') {
         sessionId = event.thread_id;
       }
       if (request.provider === 'claude' && typeof event.session_id === 'string') {
         sessionId = event.session_id;
+      }
+      if (event.type === 'error' && typeof event.message === 'string') {
+        eventError = event.message;
+      } else if (event.type === 'turn.failed') {
+        const err = event.error as { message?: unknown } | undefined;
+        if (typeof err?.message === 'string') eventError = err.message;
+      } else if (event.type === 'result' && event.is_error === true && typeof event.result === 'string') {
+        eventError = event.result;
       }
       failed ||= event.type === 'turn.failed' || (event.type === 'result' && event.is_error === true);
       onEvent(event);
@@ -115,7 +185,8 @@ export async function runAgent(request: AgentRequest,
   try {
     const [code] = await Promise.all([exit, read()]);
     if (code !== 0 || failed) {
-      throw new Error(`${request.provider} 执行失败（退出码 ${code}）${diagnostic.trim() ? `：${diagnostic.trim()}` : ''}`);
+      const detail = diagnostic.trim() || eventError.trim() || rawOut.trim();
+      throw new Error(`${request.provider} 执行失败（退出码 ${code}）${detail ? `：${detail}` : ''}`);
     }
     if (!sessionId) throw new Error(`${request.provider} 未返回会话 ID`);
     return sessionId;

@@ -1,4 +1,6 @@
-import { createDecipheriv, randomUUID } from 'node:crypto';
+import { createDecipheriv, createHash, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { basename } from 'node:path';
 import { EnvHttpProxyAgent, fetch as undiciFetch } from 'undici';
 import WebSocket from 'ws';
 import type { AttachmentKind, IncomingAttachment } from '../../core/attachments.js';
@@ -47,6 +49,8 @@ interface Frame {
     chattype?: string;
     from?: { userid?: string };
     quote?: WeComContent;
+    upload_id?: string;
+    media_id?: string;
   };
 }
 
@@ -162,12 +166,16 @@ export async function downloadWeComImages(
 export const downloadWeComMedia = downloadWeComImages;
 
 export class WeCom {
-  private socket = new WebSocket('wss://openws.work.weixin.qq.com', {
-    handshakeTimeout: 10000,
-    perMessageDeflate: false,
-  });
-  private pending = new Map<string, (code: number | undefined) => void>();
+  private socket: WebSocket;
+  private pending = new Map<string, (frame: Frame) => void>();
   private ready = false;
+
+  constructor(url = 'wss://openws.work.weixin.qq.com') {
+    this.socket = new WebSocket(url, {
+      handshakeTimeout: 10000,
+      perMessageDeflate: false,
+    });
+  }
 
   async run(
     botId: string,
@@ -200,7 +208,7 @@ export class WeCom {
             (user === undefined || frame.body?.from?.userid === user)) {
           console.warn('忽略未支持的企微消息帧', { msgtype: frame.body?.msgtype, keys: Object.keys(frame.body ?? {}) });
         } else if (frame.headers?.req_id && typeof frame.errcode === 'number') {
-          this.pending.get(frame.headers.req_id)?.(frame.errcode);
+          this.pending.get(frame.headers.req_id)?.(frame);
         }
       } catch { console.error('企微消息解析失败'); }
     });
@@ -219,20 +227,56 @@ export class WeCom {
     } finally { clearInterval(timer); this.close(); }
   }
   close() { this.ready = false; this.socket.close(); }
-  send(chat: string, text: string) {
-    return this.request('aibot_send_msg', { chatid: chat, msgtype: 'markdown', markdown: { content: text } });
+  async send(chat: string, text: string, options?: { images?: string[] }): Promise<void> {
+    await this.request('aibot_send_msg', { chatid: chat, msgtype: 'markdown', markdown: { content: text } });
+    for (const image of options?.images ?? []) {
+      try {
+        const mediaId = await this.uploadImage(image);
+        await this.request('aibot_send_msg', { chatid: chat, msgtype: 'image', image: { media_id: mediaId } });
+      } catch (error) {
+        console.warn(`企微图片发送失败（${image}）：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
-  private async request(cmd: string, body?: object) {
+  private async uploadImage(filePath: string): Promise<string> {
+    const buf = await readFile(filePath);
+    const chunkSize = 512 * 1024;
+    const totalChunks = Math.max(1, Math.ceil(buf.length / chunkSize));
+    const init = await this.request('aibot_upload_media_init', {
+      type: 'image',
+      filename: basename(filePath),
+      total_size: buf.length,
+      total_chunks: totalChunks,
+      md5: createHash('md5').update(buf).digest('hex'),
+    });
+    const uploadId = init.body?.upload_id;
+    if (!uploadId) throw new Error('企微图片上传初始化失败：缺少 upload_id');
+    for (let index = 0; index < totalChunks; index++) {
+      const chunk = buf.subarray(index * chunkSize, (index + 1) * chunkSize);
+      await this.request('aibot_upload_media_chunk', {
+        upload_id: uploadId,
+        chunk_index: index,
+        base64_data: chunk.toString('base64'),
+      });
+    }
+    const finish = await this.request('aibot_upload_media_finish', { upload_id: uploadId });
+    const mediaId = finish.body?.media_id;
+    if (!mediaId) throw new Error('企微图片上传完成失败：缺少 media_id');
+    return mediaId;
+  }
+  private async request(cmd: string, body?: object): Promise<Frame> {
     const id = randomUUID();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const code = await new Promise<number | undefined>((resolve, reject) => {
+      const frame = await new Promise<Frame>((resolve, reject) => {
         timer = setTimeout(() => reject(new Error(`企微 ${cmd} 超时`)), 10000);
         this.pending.set(id, resolve);
         this.socket.send(JSON.stringify({ cmd, headers: { req_id: id }, body }));
       });
+      const code = frame.errcode;
       if (cmd === 'aibot_send_msg' && code === 45002) throw new PermanentNoticeError('企微拒绝任务通知：消息内容超长（45002）');
       if (code !== 0) throw new Error(`企微 ${cmd} 返回 ${code}`);
+      return frame;
     } finally { clearTimeout(timer); this.pending.delete(id); }
   }
 }

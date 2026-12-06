@@ -4,7 +4,7 @@ Rig 是面向个人开发工作区的 Node.js CLI。主 Agent 在宿主机接收
 
 ## 安装和试用
 
-需要 Node.js 22、Docker，以及宿主机上已配置的 Codex 或 Claude Code。
+需要 Node.js 18.17+、Docker，以及宿主机上已配置的 Codex 或 Claude Code。
 
 ```bash
 npm ci
@@ -25,7 +25,7 @@ rig ask '查看当前工作区的执行状态'
 
 先用 `Ctrl+C` 退出正在运行的 `rig start`，再安装本次 `npm pack` 生成的包。对于本次更新使用 `war-rig-0.1.0.tgz`，不要重装旧版本包。执行 `rig --version` 验证安装版本，再重新运行 `rig start`；启动终端和 `rig logs` 也会记录实际运行版本。更新 CLI 不会清除工作区配置或容器数据。
 
-`workspace init` 生成草稿。启用前审阅 `.rig/sandbox/Dockerfile`、`.rig/sandbox/sandbox.json` 和可选的 `.rig/sandbox/app.draft.json`。开发镜像须包含要派发的 CLI，容器认证可通过对应的 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY` 环境变量提供。工作区的 `code/` 读写挂载到 `/workspace`，`dev/` 保留在宿主机。将服务数据、密钥和个人配置保存在挂载范围外。当前应用命令在开发容器运行，适用于能在容器内直接启停的项目。
+`workspace init` 生成沙盒底座草稿（`Dockerfile` 与 `dev/sandbox-plan.json`）。启用前审阅 `.rig/sandbox/Dockerfile` 和 `.rig/sandbox/sandbox.json`。开发镜像须包含要派发的 CLI，容器认证可通过对应的 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY` 环境变量提供。工作区的 `code/` 读写挂载到 `/workspace`，`dev/` 保留在宿主机。将服务数据、密钥和个人配置保存在挂载范围外。dev 环境（`.env.local`、隔离 `infra` 与启动脚本）可在沙盒就绪后交由容器执行 Agent 在 `/workspace` 内准备与实测，并通过 `app_register` / `app_start` 启停。
 
 用 `rig workspace refresh <service> [name]` 执行 `app.refresh` 中登记的服务命令。命令结束后运行 `app.health`，开发容器继续运行。主 Agent 也可在开发执行期间通过 MCP 请求后台刷新，再通过状态工具查询结果。`rig workspace doctor` 检查已运行容器里的 CLI 是否能完成实际无头调用。
 
@@ -164,13 +164,13 @@ rig git identity 'Work Name' 'you@company.example' lcp-dev
 
 现有 LCP 的应用服务由宿主机 Compose 管理。开发容器会挂载源码工作区，需将 `dev/lcp4/.env.secrets` 和 `dev/lcp4/data/` 放在开发容器看不到的位置。当前企微生成的方案配置开发容器，LCP 应用的宿主机 Compose 控制仍待接入。
 
-Nux 一次分析 `code/` 和已有 `dev/`，分别产出沙盒草稿与联调说明。完整说明写入 `dev/sandbox-plan.json`，本地 `workspace init` 也会完整显示；较长的企微通知会提示查看该文件。`code/<项目>` 映射到容器 `/workspace/<项目>`，不是 `/workspace/code/<项目>`；`application.cwd` 仍使用宿主工作区相对路径。宿主机脚本和 Compose 只记录入口，不由 Rig 自动启停。现有 Compose、启动脚本、凭证和数据都不由 Nux 生成或覆盖。只有应用可直接在开发容器运行且没有 `dev/app.json` 时，Nux 才生成 `.rig/sandbox/app.draft.json`；工作目录必须在 `code/` 下。生成草稿不写 `dev/app.json`，也不改变已生效配置。`workspace activate` 只启用沙盒配置，`workspace start` 只准备开发容器和验证 Agent；应用配置由 `rig workspace app-activate [name]` 单独启用（优先使用维护者的 `dev/app.json`），由 `rig workspace app-start [name]` 显式启动并检查就绪。旧版已启用的应用接入仍然有效。企微重新配置只生成草稿，不能凭「确认」替换现有容器。Rig 从 `.rig/sandbox/` 启用沙盒草稿，也兼容旧版 `.rig/sandbox.json`。草稿可声明 `protectedPaths`，例如 `["code/project/.env.secrets", "code/project/data"]`。这些路径位于 `code/` 且存在时，Rig 会阻止启动。
+沙盒初始化阶段只做静态依赖扫描并产出 `.rig/sandbox/Dockerfile` 与 `dev/sandbox-plan.json`（完整说明写入 `dev/sandbox-plan.json`，本地 `workspace init` 也会完整显示）。`code/<项目>` 映射到容器 `/workspace/<项目>`，不是 `/workspace/code/<项目>`；`application.cwd` 仍使用宿主工作区相对路径。`workspace activate` 只启用沙盒配置，`workspace start` / `workspace restart` 准备或重启开发容器并验证 Agent；dev 联调配置由容器执行 Agent 在容器就绪后实地生成并实测，再经 `app_register` 登记，或由维护者在 `dev/app.json` 维护并用 `rig workspace app-activate [name]` 启用，随后可用 `rig workspace app-start` / `app-stop` / `app-restart` / `app-clean` 管理应用与隔离中间件生命周期。Rig 从 `.rig/sandbox/` 启用沙盒草稿，也兼容旧版 `.rig/sandbox.json`。草稿可声明 `protectedPaths`，例如 `["code/project/.env.secrets", "code/project/data"]`。这些路径位于 `code/` 且存在时，Rig 会阻止启动。
 
 ## 角色和模型
 
-Furiosa（`main`）负责对话和调度。Nux（`sandbox-setup`）按需开启独立会话，生成沙盒草稿。执行职位包括 `developer`（开发工程师）、`tester`（测试工程师）、`troubleshooter`（故障排查工程师）和 `reviewer`（代码审查员）。
+Furiosa（`main`）负责对话、调度与多步接力编排；内部 `sandbox-setup` 仅在缺少 `Dockerfile` 时按需执行一次性只读沙盒扫描。执行职位包括 `developer`（开发工程师）、`tester`（测试工程师）、`troubleshooter`（故障排查工程师）和 `reviewer`（代码审查员）。
 
-`~/.rig/roles/<角色标识>.md` 可自定义角色。执行角色还可以在工作区 `.rig/roles/` 中覆盖或新增，优先级为工作区、全局、内置。Markdown 首行 `# 显示名` 可以设置显示名称，后续内容是角色说明。Furiosa 和 Nux 的定义从宿主配置目录读取。
+`~/.rig/roles/<角色标识>.md` 可自定义角色。执行角色还可以在工作区 `.rig/roles/` 中覆盖或新增，优先级为工作区、全局、内置。Markdown 首行 `# 显示名` 可以设置显示名称，后续内容是角色说明。Furiosa 的定义从宿主配置目录读取。
 
 ```bash
 mkdir -p .rig/roles

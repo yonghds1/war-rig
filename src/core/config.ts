@@ -44,6 +44,8 @@ export interface Config {
   previewPort?: number;
   workspacePreviewPort?: Record<string, number>;
   mcpServers?: Record<string, McpServerConfig>;
+  workspaceMcpServers?: Record<string, Record<string, McpServerConfig>>;
+  workspaceDisabledPlugins?: Record<string, string[]>;
   workspaces: Record<string, string>;
   wecom?: { botId: string; user: string; chat?: string; secret?: string };
 }

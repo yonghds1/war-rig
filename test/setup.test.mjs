@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { WebSocketServer } from 'ws';
 import { incoming } from '../dist/channels/wecom/client.js';
 import { confined } from '../dist/sandbox/index.js';
 
@@ -176,6 +177,100 @@ test('parses WeCom image and mixed frames and decrypts downloaded media', async 
   );
 });
 
+test('WeCom uploads images with the AI Bot chunked protocol and degrades gracefully', async () => {
+  const { createHash } = await import('node:crypto');
+  const { WeCom } = await import('../dist/channels/wecom/client.js');
+  const base = await mkdtemp(join(tmpdir(), 'rig-wecom-upload-'));
+  const data = Buffer.alloc(512 * 1024 + 7, 0x5a);
+  const imagePath = join(base, 'shot.png');
+  await writeFile(imagePath, data);
+
+  const frames = [];
+  let uploadFailure;
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise((resolve, reject) => {
+    server.once('listening', resolve);
+    server.once('error', reject);
+  });
+  server.on('connection', socket => {
+    socket.on('message', raw => {
+      const frame = JSON.parse(raw.toString());
+      frames.push(frame);
+      const reply = { cmd: frame.cmd, headers: { req_id: frame.headers.req_id }, errcode: 0, body: {} };
+      if (uploadFailure && frame.cmd.startsWith('aibot_upload_media')) {
+        reply.errcode = uploadFailure;
+      } else if (frame.cmd === 'aibot_upload_media_init') {
+        reply.body = { upload_id: 'upload-1' };
+      } else if (frame.cmd === 'aibot_upload_media_finish') {
+        reply.body = { media_id: 'media-1' };
+      }
+      socket.send(JSON.stringify(reply));
+    });
+  });
+  const { port } = server.address();
+  const client = new WeCom(`ws://127.0.0.1:${port}`);
+  let markReady;
+  const ready = new Promise(resolve => { markReady = resolve; });
+  const done = client.run('bot-id', 'secret', 'user1', () => {}, markReady);
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.map(String).join(' '));
+  try {
+    await ready;
+    await client.send('user1', 'hi', { images: [imagePath] });
+
+    assert.deepEqual(frames.map(frame => frame.cmd).slice(0, 7), [
+      'aibot_subscribe',
+      'aibot_send_msg',
+      'aibot_upload_media_init',
+      'aibot_upload_media_chunk',
+      'aibot_upload_media_chunk',
+      'aibot_upload_media_finish',
+      'aibot_send_msg',
+    ]);
+    const markdown = frames[1].body;
+    assert.equal(markdown.msgtype, 'markdown');
+    assert.equal(markdown.chatid, 'user1');
+    assert.equal(markdown.markdown.content, 'hi');
+
+    const init = frames[2].body;
+    assert.deepEqual(init, {
+      type: 'image',
+      filename: 'shot.png',
+      total_size: data.length,
+      total_chunks: 2,
+      md5: createHash('md5').update(data).digest('hex'),
+    });
+    const chunks = frames.filter(frame => frame.cmd === 'aibot_upload_media_chunk');
+    assert.deepEqual(chunks.map(frame => frame.body.chunk_index), [0, 1]);
+    assert.ok(chunks.every(frame => frame.body.upload_id === 'upload-1'));
+    assert.deepEqual(
+      Buffer.concat(chunks.map(frame => Buffer.from(frame.body.base64_data, 'base64'))),
+      data,
+    );
+    assert.deepEqual(frames[5].body, { upload_id: 'upload-1' });
+    const imageSend = frames[6].body;
+    assert.equal(imageSend.chatid, 'user1');
+    assert.equal(imageSend.msgtype, 'image');
+    assert.equal(imageSend.image.media_id, 'media-1');
+
+    uploadFailure = 40001;
+    await client.send('user1', 'upload fails', { images: [imagePath] });
+    uploadFailure = undefined;
+    await client.send('user1', 'missing image', { images: [join(base, 'missing.png')] });
+
+    const imageSends = frames.filter(frame => frame.cmd === 'aibot_send_msg' && frame.body?.msgtype === 'image');
+    assert.equal(imageSends.length, 1);
+    assert.equal(warnings.length, 2);
+  } finally {
+    console.warn = originalWarn;
+    client.close();
+    await done.catch(() => {});
+    await new Promise(resolve => server.close(resolve));
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
 test('workspace registration and candidate activation use a separate state directory', async () => {
   const base = await mkdtemp(join(tmpdir(), 'rig-setup-'));
   try {
@@ -331,8 +426,8 @@ printf '%s\\n' '{"type":"result","session_id":"test","result":"LOCAL_REPLY"}'
   } finally { await rm(base, { recursive: true }); }
 });
 
-test('Nux reuses existing dev settings and only proposes container-side application commands', async () => {
-  const base = await mkdtemp(join(tmpdir(), 'rig-nux-dev-'));
+test('sandbox planner runs read-only at ws.root, validates WORKDIR, and keeps dev/app.json untouched', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'rig-sandbox-plan-'));
   try {
     const root = join(base, 'work');
     const bin = join(base, 'bin');
@@ -352,13 +447,13 @@ const fs = require('node:fs');
 (async () => {
   let prompt = '';
   for await (const chunk of process.stdin) prompt += chunk;
-  if (!prompt.includes('优先复用已有启动入口') || !prompt.includes('宿主机 Docker Compose') || !prompt.includes('code/lcp4 对应容器路径 /workspace/lcp4')) throw Error('Missing Nux reuse or mount instructions');
+  if (!prompt.includes('code/app 对应 /workspace/app')) throw Error('Missing mount boundary instruction');
   const spec = JSON.parse(fs.readFileSync(process.argv[process.argv.indexOf('--mcp-config') + 1])).mcpServers.rig;
   const { url, token } = JSON.parse(fs.readFileSync(spec.args.at(-1)));
   const response = await fetch(url, { method: 'POST', headers: { authorization: 'Bearer ' + token }, body: JSON.stringify({
     id: 1, method: 'tools/call', params: { name: 'sandbox_propose', arguments: {
-      dockerfile: 'FROM alpine:3\\nWORKDIR ' + process.env.TEST_IMAGE_CWD, summary: '复用 dev/lcp4/start.sh；' + '验证方案。'.repeat(300) + '宿主机入口未接入自动启停',
-      application: JSON.stringify({ cwd: process.env.TEST_APP_CWD, start: ['true'], stop: ['true'], health: ['true'] }),
+      dockerfile: 'FROM alpine:3\\nRUN npm install -g @anthropic-ai/claude-code\\nWORKDIR ' + process.env.TEST_IMAGE_CWD,
+      summary: '复用 dev/lcp4/start.sh；' + '验证方案。'.repeat(300) + '宿主机入口未接入自动启停',
     } },
   }) });
   const result = await response.json();
@@ -366,29 +461,23 @@ const fs = require('node:fs');
   console.log(JSON.stringify({ type: 'result', session_id: 'test', result: 'ok' }));
 })().catch(error => { console.error(error.message); process.exitCode = 1; });
 `, { mode: 0o700 });
-    const plan = (cwd, imageCwd = '/workspace/lcp4') => spawnSync(process.execPath, ['dist/cli.js', 'workspace', 'init'], {
-      env: { ...env, TEST_APP_CWD: cwd, TEST_IMAGE_CWD: imageCwd }, encoding: 'utf8', timeout: 10000,
+    const plan = (imageCwd = '/workspace/lcp4') => spawnSync(process.execPath, ['dist/cli.js', 'workspace', 'init'], {
+      env: { ...env, TEST_IMAGE_CWD: imageCwd }, encoding: 'utf8', timeout: 10000,
     });
-    const wrongMount = plan('code', '/workspace/code/lcp4');
+    const wrongMount = plan('/workspace/code/lcp4');
     assert.equal(wrongMount.status, 1);
     assert.match(wrongMount.stderr, /code\/<项目> → \/workspace\/<项目>/);
-    const rejected = plan('dev/lcp4');
-    assert.equal(rejected.status, 1);
-    assert.match(rejected.stderr, /宿主机应用只写入方案说明/);
-    const created = plan('code');
+    const created = plan('/workspace/lcp4');
     assert.equal(created.status, 0, created.stderr);
-    assert.match(created.stdout, /宿主机入口未接入自动启停\n审阅草稿后/);
+    assert.match(created.stdout, /宿主机入口未接入自动启停\n开发沙盒已自动启用/);
     await assert.rejects(readFile(appPath), { code: 'ENOENT' });
-    const draftApp = join(root, '.rig', 'sandbox', 'app.draft.json');
-    assert.equal(JSON.parse(await readFile(draftApp, 'utf8')).cwd, 'code');
-    const rig = (...args) => spawnSync(process.execPath, ['dist/cli.js', 'workspace', ...args], { env, encoding: 'utf8' });
-    assert.equal(rig('activate').status, 0);
-    await assert.rejects(readFile(join(state, 'workspaces', 'demo', 'app.json')), { code: 'ENOENT' });
-    assert.equal(rig('app-activate').status, 0);
-    assert.equal(JSON.parse(await readFile(join(state, 'workspaces', 'demo', 'app.json'), 'utf8')).cwd, 'code');
     const maintained = '{"cwd":"code","start":["maintained"],"stop":["true"],"health":["true"]}\n';
     await writeFile(appPath, maintained);
-    const reused = plan('code');
+    const rig = (...args) => spawnSync(process.execPath, ['dist/cli.js', 'workspace', ...args], { env, encoding: 'utf8' });
+    assert.equal(rig('activate').status, 0);
+    assert.equal(rig('app-activate').status, 0);
+    assert.equal(JSON.parse(await readFile(join(state, 'workspaces', 'demo', 'app.json'), 'utf8')).cwd, 'code');
+    const reused = plan('/workspace/lcp4');
     assert.equal(reused.status, 0, reused.stderr);
     assert.equal(await readFile(appPath, 'utf8'), maintained);
     assert.equal(await readFile(start, 'utf8'), '#!/bin/sh\n# host Compose entry\n');

@@ -13,7 +13,7 @@
 
 ## 快速开始
 
-需要 Node.js 22 或更新版本、Docker，以及宿主机上已配置可用的 Codex 或 Claude Code。当前主要面向 Linux / WSL2。
+需要 Node.js 18.17+（推荐 20/22 LTS）、Docker，以及宿主机上已配置可用的 Codex 或 Claude Code。当前主要面向 Linux / WSL2。
 
 在本项目目录安装 CLI：
 
@@ -58,6 +58,10 @@ rig workspace add demo /path/to/workspace # 登记其他工作区
 rig workspace use demo                   # 切换工作区
 rig workspace status                     # 查看开发环境状态
 rig workspace doctor --tools             # 验证容器内 Agent 及工具调用
+rig workspace app-start                  # 启动隔离基础设施与应用预览
+rig workspace app-stop                   # 停止应用与基础设施（保留沙盒容器）
+rig workspace app-clean                  # 停止并清理 dev 基础设施容器/网络/卷
+rig workspace restart                    # 重启沙盒容器
 rig wecom setup                          # 绑定企业微信
 rig role list                            # 查看角色
 rig logs --follow                        # 跟踪运行日志
@@ -82,7 +86,7 @@ Docker 集成测试可用 `RIG_DOCKER_TEST=1 npm test` 启用；测试边界与�
 
 ## 命名灵感
 
-项目命名灵感来自《疯狂的麦克斯：狂暴之路》。Furiosa 是负责对话与调度的主 Agent，Nux 负责开发沙盒规划，谨以这些命名致敬。
+项目命名灵感来自《疯狂的麦克斯：狂暴之路》。Furiosa 是负责对话与调度的主 Agent，谨以此命名致敬。
 
 本项目为独立软件项目，与该影片及其权利方无关联，亦未获其授权或背书。
 

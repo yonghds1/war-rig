@@ -1,6 +1,8 @@
 import { setupWeCom } from '../channels/wecom/setup.js';
-import { home, mcpServerName, parsePreviewPort, save, workspace, type Config, type McpServerConfig } from '../core/config.js';
+import { effectivePreviewPort, home, mcpServerName, parsePreviewPort, save, workspace, type Config, type McpServerConfig } from '../core/config.js';
 import { modelAlias, modelOptions, resolveRoles, roleId } from '../core/roles.js';
+import { BUILTIN_PLUGINS, resolvePluginServer } from '../plugins/index.js';
+import { active } from '../sandbox/index.js';
 import { gitIdentity } from './init-setup.js';
 
 export async function handleModel(action: string | undefined, args: string[], settings: Config): Promise<boolean> {
@@ -147,6 +149,62 @@ export async function handleMcp(action: string | undefined, args: string[], sett
     }
     settings.mcpServers = { ...settings.mcpServers, [name]: entry };
     await save(home, 'config.json', settings);
+    return true;
+  }
+  return false;
+}
+
+export async function handlePlugin(action: string | undefined, args: string[], settings: Config): Promise<boolean> {
+  if (action === 'list') {
+    const ws = settings.current && settings.workspaces[settings.current] ? workspace(settings) : undefined;
+    const wsPlugins = ws ? settings.workspaceMcpServers?.[ws.name] ?? {} : {};
+    const disabled = new Set(ws ? settings.workspaceDisabledPlugins?.[ws.name] ?? [] : []);
+    const spec = ws ? await active(ws).catch(() => undefined) : undefined;
+    for (const plugin of Object.values(BUILTIN_PLUGINS)) {
+      const matched = ws && !disabled.has(plugin.id) ? await plugin.detect?.(ws, spec) : false;
+      const scope = settings.mcpServers?.[plugin.id]
+        ? 'global'
+        : wsPlugins[plugin.id]
+        ? `enabled:${ws!.name}`
+        : disabled.has(plugin.id)
+        ? `disabled:${ws!.name}`
+        : matched
+        ? `auto:${ws!.name}`
+        : 'idle';
+      console.log(`${plugin.id}  [${scope}]  ${plugin.description}`);
+    }
+    return true;
+  }
+  if (action === 'enable' || action === 'disable') {
+    const id = args[2];
+    const wsName = args[3];
+    const plugin = id ? BUILTIN_PLUGINS[id] : undefined;
+    if (!plugin || args.length > 4) {
+      throw new Error(`用法：rig plugin ${action} <${Object.keys(BUILTIN_PLUGINS).join('|')}> [workspace]`);
+    }
+    const ws = workspace(settings, wsName);
+    const current = { ...(settings.workspaceMcpServers?.[ws.name] ?? {}) };
+    const disabledSet = new Set(settings.workspaceDisabledPlugins?.[ws.name] ?? []);
+    if (action === 'enable') {
+      disabledSet.delete(plugin.id);
+      const previewUrl = `http://127.0.0.1:${effectivePreviewPort(settings, ws.name)}`;
+      current[plugin.id] = resolvePluginServer(plugin, { ws, previewUrl });
+    } else {
+      delete current[plugin.id];
+      disabledSet.add(plugin.id);
+    }
+    const nextMap = { ...settings.workspaceMcpServers };
+    if (Object.keys(current).length) nextMap[ws.name] = current;
+    else delete nextMap[ws.name];
+    settings.workspaceMcpServers = nextMap;
+
+    const nextDisabled = { ...settings.workspaceDisabledPlugins };
+    if (disabledSet.size) nextDisabled[ws.name] = [...disabledSet];
+    else delete nextDisabled[ws.name];
+    settings.workspaceDisabledPlugins = nextDisabled;
+
+    await save(home, 'config.json', settings);
+    console.log(`${action === 'enable' ? '已为工作区启用' : '已为工作区禁用'}插件 ${plugin.id}（${ws.name}）`);
     return true;
   }
   return false;

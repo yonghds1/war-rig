@@ -42,7 +42,8 @@ else if (process.argv[2] === 'exec') {
     assert.deepEqual(await checkAgents(ws, ['codex'], () => {}), ['codex']);
     const launch = await agentLaunch(ws, 'codex');
     const probe = JSON.parse(await readFile(env.MOCK_PROBE_LOG, 'utf8'));
-    assert.deepEqual(probe, [...launch.launcher.slice(1), 'codex', 'exec', ...launch.options, '--skip-git-repo-check', '--json', '-']);
+    const normalize = args => args.map(arg => arg.startsWith('CODEX_HOME=/rig-agent/codex-exec-') ? 'CODEX_HOME=/rig-agent/codex-exec-ID' : arg);
+    assert.deepEqual(normalize(probe), normalize([...launch.launcher.slice(1), 'codex', 'exec', ...launch.options, '--skip-git-repo-check', '--json', '-']));
     assert.ok(probe.includes('model_providers.rig_gateway.base_url="http://gateway.test:9999/v1"'));
     assert.ok(probe.includes('model_providers.rig_gateway.env_key="RIG_CODEX_TEST_KEY"'));
     assert.ok(probe.includes('model_providers.rig_gateway.wire_api="responses"'));

@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { AgentConfigError, hostCodex, relayKey, startCodexRelay } from '../agents/codex-relay.js';
 import { mcpRelayKey, startMcpRelay } from '../agents/mcp-relay.js';
 import { agentText, runAgent, type Provider } from '../agents/runtime.js';
 import { codexConnection, config, read, save, type Config } from '../core/config.js';
+import { anySignal } from '../core/signal.js';
+import { resolveWorkspacePlugins } from '../plugins/index.js';
 import {
   assertCurrentImage,
   assertNativePolicy,
@@ -14,7 +16,7 @@ import {
   nativePolicy,
   runningId,
 } from './docker.js';
-import { active, assertUnprotected, codeRoot, container, execute, stateDir, validateProtectedPaths } from './spec.js';
+import { active, assertUnprotected, codeRoot, container, execute, inspectCodeDir, readDraft, stateDir, validateProtectedPaths } from './spec.js';
 import type { Progress, Readiness, Verification, Workspace } from './types.js';
 
 function workspaceCodex(ws: Workspace, settings: Config) {
@@ -78,7 +80,9 @@ async function resolveAgent(ws: Workspace, provider: Provider, options: string[]
 export async function agentLaunch(ws: Workspace, provider: Provider, options: string[] = [], startRelay = false) {
   const { settings, profile, inherited, profileId, external, native, target } = await resolveAgent(ws, provider, options);
   const relay = inherited && startRelay ? await startCodexRelay(inherited) : undefined;
-  const mcpServers = startRelay && settings.mcpServers && Object.keys(settings.mcpServers).length ? settings.mcpServers : undefined;
+  const activeSpec = startRelay ? await active(ws).catch(() => undefined) : undefined;
+  const mergedMcp = startRelay ? await resolveWorkspacePlugins(ws, settings, activeSpec) : {};
+  const mcpServers = startRelay && Object.keys(mergedMcp).length ? mergedMcp : undefined;
   const mcpRelay = mcpServers ? await startMcpRelay(mcpServers).catch(async error => {
     await relay?.close();
     throw error;
@@ -124,6 +128,11 @@ export async function agentLaunch(ws: Workspace, provider: Provider, options: st
   }
   if (native) options = [...options, '--sandbox', 'workspace-write', '-c', 'approval_policy="never"'];
   if (external) options = [...options, '--dangerously-bypass-approvals-and-sandbox'];
+  const codexHomeName = provider === 'codex' ? `codex-exec-${randomUUID().slice(0, 8)}` : undefined;
+  if (codexHomeName) {
+    await mkdir(join(stateDir(ws), 'agent-home', codexHomeName), { recursive: true, mode: 0o700 });
+  }
+  const codexHome = codexHomeName ? ['-e', `CODEX_HOME=/rig-agent/${codexHomeName}`] : [];
   const identity = settings.workspaceGit?.[ws.name] ?? settings.git;
   const git = identity ? [
     '-e', `GIT_AUTHOR_NAME=${identity.name}`, '-e', `GIT_AUTHOR_EMAIL=${identity.email}`,
@@ -144,6 +153,7 @@ export async function agentLaunch(ws: Workspace, provider: Provider, options: st
       relay?.close(),
       mcpRelay?.close(),
       mcpConfigFile ? unlink(mcpConfigFile) : Promise.resolve(),
+      codexHomeName ? rm(join(stateDir(ws), 'agent-home', codexHomeName), { recursive: true, force: true }) : Promise.resolve(),
     ]);
   };
   if (usesHostGateway && env) {
@@ -158,11 +168,11 @@ export async function agentLaunch(ws: Workspace, provider: Provider, options: st
     }
   }
   return {
-    launcher: ['docker', 'exec', '-i', ...keys.flatMap(key => (relay && key === relayKey) || (mcpRelay && key === mcpRelayKey) || process.env[key] ? ['-e', key] : []), ...noProxy, ...git, target],
+    launcher: ['docker', 'exec', '-i', ...keys.flatMap(key => (relay && key === relayKey) || (mcpRelay && key === mcpRelayKey) || process.env[key] ? ['-e', key] : []), ...noProxy, ...codexHome, ...git, target],
     options,
     profileId,
     env,
-    close: usesHostGateway ? close : undefined,
+    close: (usesHostGateway || codexHomeName) ? close : undefined,
   };
 }
 
@@ -198,6 +208,53 @@ export async function verifiedAgents(ws: Workspace): Promise<Provider[]> {
   return (await sandboxReadiness(ws)).agents;
 }
 
+export type WorkspaceStage =
+  | 'need_code'
+  | 'need_sandbox_draft'
+  | 'draft_pending_activate'
+  | 'docker_unavailable'
+  | 'sandbox_not_running'
+  | 'ready';
+
+export interface WorkspaceProgress {
+  stage: WorkspaceStage;
+  codeDirs: string[];
+  hasDraft: boolean;
+  hasActiveSandbox: boolean;
+  hasActiveApp: boolean;
+  readiness: Readiness;
+}
+
+export async function workspaceProgress(ws: Workspace): Promise<WorkspaceProgress> {
+  const [codeStatus, hasDraft, activeSpec, readiness] = await Promise.all([
+    inspectCodeDir(ws).catch(() => ({ exists: false, hasCode: false, entries: [] as string[] })),
+    readDraft(ws).then(() => true, () => false),
+    active(ws).catch(() => undefined),
+    sandboxReadiness(ws),
+  ]);
+  const hasActiveSandbox = !!activeSpec;
+  const hasActiveApp = !!activeSpec?.app;
+  const stage: WorkspaceStage = readiness.state === 'docker_unavailable'
+    ? 'docker_unavailable'
+    : !codeStatus.hasCode
+    ? 'need_code'
+    : readiness.state === 'ready'
+    ? 'ready'
+    : hasActiveSandbox
+    ? 'sandbox_not_running'
+    : hasDraft
+    ? 'draft_pending_activate'
+    : 'need_sandbox_draft';
+  return {
+    stage,
+    codeDirs: codeStatus.entries,
+    hasDraft,
+    hasActiveSandbox,
+    hasActiveApp,
+    readiness,
+  };
+}
+
 export async function checkAgents(ws: Workspace, agents: Provider[], report: Progress = console.log, cancellation?: AbortSignal, options: { reuse?: boolean; tools?: boolean } = {}) {
   const current = await inspectContainer(ws);
   if (current.state === 'docker_unavailable') throw new Error('无法查询 Docker，未能判定开发容器状态；请在宿主终端检查 Docker 连接与权限');
@@ -220,14 +277,14 @@ export async function checkAgents(ws: Workspace, agents: Provider[], report: Pro
         continue;
       }
     }
-    report(`正在验证 ${provider}（最长 30 秒）`);
-    const timeout = AbortSignal.timeout(30000);
+    report(`正在验证 ${provider}（最长 60 秒）`);
+    const timeout = AbortSignal.timeout(60000);
     try {
       let reply: string | undefined;
       const { profileId, close, ...launch } = await agentLaunch(ws, provider, [], true);
       try {
         await runAgent({ provider, cwd: stateDir(ws), ...launch,
-          prompt: 'Reply exactly RIG_OK without tools.', signal: cancellation ? AbortSignal.any([timeout, cancellation]) : timeout }, event => {
+          prompt: 'Reply exactly RIG_OK without tools.', signal: cancellation ? anySignal([timeout, cancellation]) : timeout }, event => {
           reply = agentText(event) ?? reply;
         });
       } finally { await close?.(); }
@@ -238,7 +295,7 @@ export async function checkAgents(ws: Workspace, agents: Provider[], report: Pro
     } catch (error) {
       cancellation?.throwIfAborted();
       const message = String(error);
-      const reason = error instanceof AgentConfigError ? error.message : timeout.aborted ? '无头探测超时（30 秒）；检查容器内模型地址、网络和认证'
+      const reason = error instanceof AgentConfigError ? error.message : timeout.aborted ? '无头探测超时（60 秒）；检查容器内模型地址、网络和认证'
         : /unauthorized|\b401\b|not logged in|missing.*api.key|authentication required/i.test(message) ? '模型认证失败；检查容器内登录或 API 密钥'
         : message.includes('未返回预期回复') ? '未返回预期的探测回复' : '无头调用失败；检查容器内 CLI、模型凭证和网络';
       const diagnostic = `${provider}：${reason}`;
@@ -251,7 +308,7 @@ export async function checkAgents(ws: Workspace, agents: Provider[], report: Pro
     const cachedTool = cached?.tools?.[provider];
     if (cachedTool !== undefined && (provider !== 'codex' || !available.includes(provider) || cached?.codexProfileId === codexProfileId)) tools[provider] = cachedTool;
     if (available.includes(provider) && options.tools) {
-      report(`正在验证 ${provider} 的工具执行（最长 30 秒）`);
+      report(`正在验证 ${provider} 的工具执行（最长 60 秒）`);
       const result = await probeAgentTools(ws, provider, id, cancellation);
       tools[provider] = result ?? true;
       report(`${provider}：${result ?? '工具执行通过（已读出容器内测试文件）'}`);
@@ -273,8 +330,8 @@ export async function checkAgents(ws: Workspace, agents: Provider[], report: Pro
 async function probeAgentTools(ws: Workspace, provider: Provider, id: string, cancellation?: AbortSignal) {
   const marker = randomUUID();
   const file = `/tmp/rig-tool-probe-${randomUUID()}`;
-  const timeout = AbortSignal.timeout(30000);
-  const signal = cancellation ? AbortSignal.any([timeout, cancellation]) : timeout;
+  const timeout = AbortSignal.timeout(60000);
+  const signal = cancellation ? anySignal([timeout, cancellation]) : timeout;
   try {
     signal.throwIfAborted();
     await execute('docker', ['exec', id, 'sh', '-c', 'umask 077; printf "%s" "$1" > "$2"', 'rig-probe', marker, file], { timeout: 5000 });

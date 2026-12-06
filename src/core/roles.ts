@@ -5,7 +5,7 @@ import type { Provider } from '../agents/runtime.js';
 
 export const roles: Record<string, { name: string; prompt: string }> = {
   main: { name: 'Furiosa', prompt: '协调工作区、与用户交流、派发执行并汇报结果。' },
-  'sandbox-setup': { name: 'Nux', prompt: '扫描工作区并提出开发沙盒配置草稿；优先复用现有 dev/ 运行配置，并区分宿主机与容器内联调入口。' },
+  'sandbox-setup': { name: '沙盒配置器', prompt: '静态分析工作区构建清单，生成开发容器 Dockerfile 与简短环境摘要。' },
   developer: { name: '开发工程师', prompt: '实现需求、修复问题并验证相关改动。' },
   architect: { name: '架构师', prompt: '分析代码架构、模块职责、调用链路与技术方案，仅输出基于源码证据的结论，不修改代码。' },
   tester: { name: '测试工程师', prompt: '复现问题、执行回归并核对验收条件。' },

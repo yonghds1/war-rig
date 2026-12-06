@@ -1,12 +1,18 @@
 {
-  "name": "war-rig",
-  "version": "0.1.0",
+  "name": "@yonghds1/war-rig",
+  "version": "0.1.6",
+  "description": "Personal workspace and coding agent orchestrator with Docker sandbox, WeCom, local preview, and MCP relay",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yonghds1/war-rig.git"
+  },
   "license": "Apache-2.0",
-  "private": true,
   "type": "module",
   "bin": {
     "rig": "dist/cli.js",
-    "war-rig": "dist/cli.js"
+    "war-rig": "dist/cli.js",
+    "rig-device-mcp": "dist/plugins/device-bridge/server.js",
+    "rig-browser-mcp": "dist/plugins/browser-preview/server.js"
   },
   "files": [
     "dist",
@@ -15,7 +21,7 @@
     "NOTICE"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=18.17.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createRequire } from 'node:module';
 import { bridge } from './agents/mcp.js';
-import { handleCodex, handleConfig, handleGit, handleMcp, handleModel, handleRole, handleWeCom } from './cli/config.js';
+import { handleCodex, handleConfig, handleGit, handleMcp, handleModel, handlePlugin, handleRole, handleWeCom } from './cli/config.js';
 import { handleInitOrDoctor } from './cli/init.js';
 import { handleStart } from './cli/start.js';
 import { handleWorkspace } from './cli/workspace.js';
@@ -31,7 +31,7 @@ Usage:
   rig wecom bind <bot-id> <owner-user-id>
   rig workspace add <name> <path>
   rig workspace use <name>
-  rig workspace <init|activate|start|app-activate|app-start|status|doctor|stop|rebuild|recreate> [name]
+  rig workspace <init|activate|start|stop|restart|app-activate|app-start|app-stop|app-restart|app-clean|status|doctor|rebuild|recreate> [name]
   rig workspace preview <port|clear> [name]
   rig workspace doctor [name] [--tools]
   rig workspace refresh <service> [name]
@@ -42,6 +42,7 @@ Usage:
   rig mcp list
   rig mcp add <name> <url> | -- <command> [args...]
   rig mcp remove <name>
+  rig plugin <list|enable|disable> [id] [workspace]
   rig ask [-i <image>]... <message>
   rig task <id>
   rig logs [--follow] [--task <id>]
@@ -64,6 +65,7 @@ async function main(args: string[]) {
   if (command === 'wecom' && await handleWeCom(action, args, settings, name, path)) return;
   if (command === 'codex' && await handleCodex(action, name, args, settings)) return;
   if (command === 'mcp' && await handleMcp(action, args, settings)) return;
+  if (command === 'plugin' && await handlePlugin(action, args, settings)) return;
   if (command === 'workspace' && await handleWorkspace(args, settings)) return;
   if (command === 'ask' && action) {
     const { text, images } = parseAskArgs(args.slice(1));

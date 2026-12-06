@@ -1,13 +1,14 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import QRCode from 'qrcode';
+import { anySignal } from '../../core/signal.js';
 
 // Compatibility with the QR flow used by @wecom/wecom-openclaw-cli 1.1.1.
 const origin = 'https://work.weixin.qq.com';
 
 export async function scanWeCom(signal: AbortSignal, show = console.log, request = fetch, pause = delay) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(300000)]);
+  const deadline = anySignal([signal, AbortSignal.timeout(300000)]);
   async function get(url: URL) {
-    const response = await request(url, { signal: AbortSignal.any([deadline, AbortSignal.timeout(10000)]), redirect: 'error' });
+    const response = await request(url, { signal: anySignal([deadline, AbortSignal.timeout(10000)]), redirect: 'error' });
     if (!response.ok) throw new Error(`企微扫码服务返回 HTTP ${response.status}`);
     return (await response.json()).data;
   }

@@ -95,3 +95,23 @@ process.stdin.on('end', () => {
     await rm(cwd, { recursive: true });
   }
 });
+
+test('runAgent surfaces JSON turn.failed and error messages when stderr is empty', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'rig-err-detail-'));
+  try {
+    const codexBin = join(cwd, 'fake-codex-err');
+    await writeFile(codexBin, `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on('end', () => {
+  console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'upstream 429 rate limit' } }));
+  process.exit(1);
+});
+`, { mode: 0o700 });
+    await assert.rejects(
+      runAgent({ provider: 'codex', executable: codexBin, cwd, prompt: 'test' }),
+      /codex 执行失败（退出码 1）：upstream 429 rate limit/,
+    );
+  } finally {
+    await rm(cwd, { recursive: true });
+  }
+});
