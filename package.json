@@ -1,6 +1,6 @@
 {
   "name": "@yonghds1/war-rig",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "description": "Personal workspace and coding agent orchestrator with Docker sandbox, WeCom, local preview, and MCP relay",
   "repository": {
     "type": "git",
