@@ -40,7 +40,7 @@ export async function scanWeCom(signal: AbortSignal, show = console.log, request
     }
   } catch (error) {
     if (signal.aborted) throw new Error('已取消企业微信扫码');
-    if (deadline.aborted) throw new Error('企业微信扫码超时，请重新运行 rig wecom setup');
+    if (deadline.aborted) throw new Error('企业微信扫码超时，请重新运行 rig channel setup wecom');
     throw error;
   }
 }

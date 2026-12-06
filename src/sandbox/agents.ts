@@ -7,6 +7,7 @@ import { agentText, runAgent, type Provider } from '../agents/runtime.js';
 import { codexConnection, config, read, save, type Config } from '../core/config.js';
 import { anySignal } from '../core/signal.js';
 import { resolveWorkspacePlugins } from '../plugins/index.js';
+import { loadExternalPlugins } from '../plugins/loader.js';
 import {
   assertCurrentImage,
   assertNativePolicy,
@@ -81,6 +82,7 @@ export async function agentLaunch(ws: Workspace, provider: Provider, options: st
   const { settings, profile, inherited, profileId, external, native, target } = await resolveAgent(ws, provider, options);
   const relay = inherited && startRelay ? await startCodexRelay(inherited) : undefined;
   const activeSpec = startRelay ? await active(ws).catch(() => undefined) : undefined;
+  if (startRelay) await loadExternalPlugins();
   const mergedMcp = startRelay ? await resolveWorkspacePlugins(ws, settings, activeSpec) : {};
   const mcpServers = startRelay && Object.keys(mergedMcp).length ? mergedMcp : undefined;
   const mcpRelay = mcpServers ? await startMcpRelay(mcpServers).catch(async error => {

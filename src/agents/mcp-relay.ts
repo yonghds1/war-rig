@@ -16,7 +16,23 @@ interface StdioPeer {
   close: () => void;
 }
 
-function createStdioPeer(config: { command: string; args?: string[]; env?: Record<string, string> }): StdioPeer {
+type StdioServerConfig = Extract<McpServerConfig, { command: string }>;
+
+const STDIO_BASE_ENV = [
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL',
+  'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ',
+  'SystemRoot', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'USERPROFILE',
+];
+
+export function buildStdioEnv(config: StdioServerConfig, hostEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of new Set([...STDIO_BASE_ENV, ...(config.allowedHostEnv ?? [])])) {
+    if (Object.hasOwn(hostEnv, key) && hostEnv[key] !== undefined) env[key] = hostEnv[key];
+  }
+  return { ...env, ...config.env };
+}
+
+function createStdioPeer(config: StdioServerConfig): StdioPeer {
   let child: ChildProcessWithoutNullStreams | undefined;
   let nextId = 1;
   const pending = new Map<number, {
@@ -34,7 +50,7 @@ function createStdioPeer(config: { command: string; args?: string[]; env?: Recor
   const ensureChild = () => {
     if (child) return child;
     const proc = spawn(config.command, config.args ?? [], {
-      env: { ...process.env, ...config.env },
+      env: buildStdioEnv(config),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });

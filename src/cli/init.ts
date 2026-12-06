@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hostCodex } from '../agents/codex-relay.js';
 import { type Provider } from '../agents/runtime.js';
-import { prompt } from '../channels/wecom/setup.js';
-import { home, save, workspace, type Config } from '../core/config.js';
+import { listChannels } from '../channels/index.js';
+import { getChannelConfig, home, save, workspace, type Config } from '../core/config.js';
+import { prompt } from '../core/prompt.js';
 import { Runtime } from '../runtime/index.js';
 import { active, app, execute, verifiedAgents } from '../sandbox/index.js';
 import { setupOptional } from './init-setup.js';
@@ -85,7 +86,10 @@ export async function handleInitOrDoctor(command: 'init' | 'doctor', args: strin
     return;
   }
   console.log(`本地对话：${settings.main && settings.mainVerified?.includes(settings.main) && available.includes(settings.main) && settings.current ? `可用（${settings.main}）` : '请运行 rig init 并登记工作区'}`);
-  console.log(`企业微信：${settings.wecom && (settings.wecom.secret || process.env.RIG_WECOM_SECRET) ? '已配置，运行 rig start 检查连接' : '未绑定，运行 rig wecom setup'}`);
+  for (const channel of listChannels()) {
+    const configured = channel.isConfigured(getChannelConfig(settings, channel.id));
+    console.log(`${channel.label}：${configured ? '已配置，运行 rig start 检查连接' : `未配置，运行 rig channel setup ${channel.id}`}`);
+  }
   if (settings.current) {
     const ws = workspace(settings);
     const agents = await verifiedAgents(ws);

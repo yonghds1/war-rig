@@ -4,7 +4,8 @@
     "module": "NodeNext",
     "rootDir": "src",
     "outDir": "dist",
-    "strict": true
+    "strict": true,
+    "declaration": true
   },
   "include": ["src/**/*.ts"]
 }

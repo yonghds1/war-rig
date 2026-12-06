@@ -62,7 +62,8 @@ rig workspace app-start                  # 启动隔离基础设施与应用预�
 rig workspace app-stop                   # 停止应用与基础设施（保留沙盒容器）
 rig workspace app-clean                  # 停止并清理 dev 基础设施容器/网络/卷
 rig workspace restart                    # 重启沙盒容器
-rig wecom setup                          # 绑定企业微信
+rig channel setup                          # 绑定聊天渠道（如企业微信）
+rig plugin list                            # 查看内置/外部插件状态
 rig role list                            # 查看角色
 rig logs --follow                        # 跟踪运行日志
 rig --help                               # 查看命令帮助

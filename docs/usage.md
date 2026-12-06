@@ -29,7 +29,7 @@ rig ask '查看当前工作区的执行状态'
 
 用 `rig workspace refresh <service> [name]` 执行 `app.refresh` 中登记的服务命令。命令结束后运行 `app.health`，开发容器继续运行。主 Agent 也可在开发执行期间通过 MCP 请求后台刷新，再通过状态工具查询结果。`rig workspace doctor` 检查已运行容器里的 CLI 是否能完成实际无头调用。
 
-`rig init` 先让你选择探测范围。回车默认只探测 Codex，输入 `2` 只探测 Claude Code，输入 `1,2` 同时探测。非交互模式默认 Codex，可用 `--agents claude` 或 `--agents codex,claude` 指定范围。至少一个所选宿主 Agent 实际调用 MCP 探针成功后，随后自动登记或复用当前目录，将其设为默认工作区，再依次提示配置全局 Git 提交身份和绑定聊天渠道。Git 和聊天渠道可直接回车跳过，已有设置会自动沿用。选择企业微信可立即配对，直接回车或加 `--skip-channel` 可跳过，之后通过 `rig wecom setup` 绑定。飞书入口显示暂未支持。在企微私聊中可以用 `/ws <name>` 切换工作区。用 `rig config progress <minutes>` 设置预约汇报间隔。
+`rig init` 先让你选择探测范围。回车默认只探测 Codex，输入 `2` 只探测 Claude Code，输入 `1,2` 同时探测。非交互模式默认 Codex，可用 `--agents claude` 或 `--agents codex,claude` 指定范围。至少一个所选宿主 Agent 实际调用 MCP 探针成功后，随后自动登记或复用当前目录，将其设为默认工作区，再依次提示配置全局 Git 提交身份和绑定聊天渠道。Git 和聊天渠道可直接回车跳过，已有设置会自动沿用。选择已注册渠道可立即配对，直接回车或加 `--skip-channel` 可跳过，之后通过 `rig channel setup` 绑定。在私聊中可以用 `/ws <name>` 切换工作区。用 `rig config progress <minutes>` 设置预约汇报间隔。
 
 ## 执行 Codex 使用自定义模型网关
 
@@ -135,13 +135,13 @@ rig workspace stop
 
 ### 企业微信私聊
 
-初始化菜单依次显示「跳过 / 企业微信 / 飞书」，回车默认跳过。可在初始化时选择企业微信，也可以稍后运行以下命令。
+初始化菜单按已注册渠道列出可绑定入口，回车默认跳过。可在初始化时选择企业微信，也可以稍后运行以下命令（`rig wecom setup` 仍作为兼容别名保留）。
 
 ```bash
-rig wecom setup
+rig channel setup wecom
 ```
 
-使用企业微信扫描终端二维码，也可以打开终端打印的授权链接查看二维码。扫码确认创建机器人后，Rig 会获取凭证并建立长连接。连接成功后，请确保机器人仅对本人可见，并在一分钟内向机器人私聊发送 `hi rig`。`hi,rig`、`Hi_rig`、`hi-rig` 等格式也可以。Rig 使用窗口内首条匹配私聊的发送者完成绑定，并将凭证保存在本机私有配置中。再运行 `rig start`。已有机器人可用 `rig wecom setup --manual` 输入 Bot ID 和 Secret。旧版手动绑定仍可使用 `RIG_WECOM_SECRET`，该环境变量优先于已保存的 Secret。
+使用企业微信扫描终端二维码，也可以打开终端打印的授权链接查看二维码。扫码确认创建机器人后，Rig 会获取凭证并建立长连接。连接成功后，请确保机器人仅对本人可见，并在一分钟内向机器人私聊发送 `hi rig`。`hi,rig`、`Hi_rig`、`hi-rig` 等格式也可以。Rig 使用窗口内首条匹配私聊的发送者完成绑定，并将凭证保存在本机私有配置中。再运行 `rig start`。已有机器人可用 `rig channel setup wecom --manual` 输入 Bot ID 和 Secret。旧版手动绑定仍可使用 `RIG_WECOM_SECRET`，该环境变量优先于已保存的 Secret。
 
 看到「企业微信已连接，可以发送私聊消息」后，从绑定的企微账号私聊机器人，先发「调用 Rig 的 status 工具，告诉我当前执行状态」。收到回复后，可在已通过 `workspace doctor` 的测试工作区派发一次「读取 README，返回第一行标题」。正常情况下主会话先确认派发，结束后在原私聊汇报标题。用 `Ctrl+C` 停止 Rig。
 

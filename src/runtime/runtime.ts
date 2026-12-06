@@ -10,7 +10,8 @@ import { effectivePreviewPort, home, read, save, workspace, type Config } from '
 import { anySignal } from '../core/signal.js';
 import { modelOptions, resolveRoles } from '../core/roles.js';
 import { writeTask } from '../core/tasks.js';
-import { BUILTIN_PLUGINS, resolveWorkspacePlugins } from '../plugins/index.js';
+import { getPlugin, resolveWorkspacePlugins } from '../plugins/index.js';
+import { loadExternalPlugins } from '../plugins/loader.js';
 import {
   activate,
   active,
@@ -679,12 +680,13 @@ export class Runtime {
           ? `\n宿主机已配置本机预览端口 ${previewPort}。若应用可在开发容器内提供 HTTP 服务，在提交可选 application JSON 时可附带 "port": <容器内实际监听端口>（容器内服务需监听 0.0.0.0），由宿主机映射到 127.0.0.1:${previewPort}。`
           : '\n宿主机当前未配置本机预览端口，无需在 application JSON 中配置端口映射。') + planningAgents
         : '';
+      if (!probe && !planning) await loadExternalPlugins();
       const activePlugins = !probe && !planning
         ? await resolveWorkspacePlugins(ws, this.config, wp?.hasActiveSandbox ? await active(ws).catch(() => undefined) : undefined)
         : {};
       const pluginNames = Object.keys(activePlugins);
       const pluginHint = pluginNames.length
-        ? `。容器执行 Agent 已自动挂载外部 MCP 插件：${pluginNames.map((name) => `${name}（${BUILTIN_PLUGINS[name]?.description ?? '外部 MCP'}）`).join('；')}；派发手机/模拟器/浏览器调试任务时可直接让子 Agent 调用这些 MCP 工具，无需在容器内盲搜宿主机 SDK`
+        ? `。容器执行 Agent 已自动挂载外部 MCP 插件：${pluginNames.map((name) => `${name}（${getPlugin(name)?.description ?? '外部 MCP'}）`).join('；')}；派发手机/模拟器/浏览器调试任务时可直接让子 Agent 调用这些 MCP 工具，无需在容器内盲搜宿主机 SDK`
         : '';
       let id: string | undefined;
       let lastPlanStep = '';

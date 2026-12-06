@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createRequire } from 'node:module';
 import { bridge } from './agents/mcp.js';
-import { handleCodex, handleConfig, handleGit, handleMcp, handleModel, handlePlugin, handleRole, handleWeCom } from './cli/config.js';
+import { handleChannel, handleCodex, handleConfig, handleGit, handleMcp, handleModel, handlePlugin, handleRole, handleWeCom } from './cli/config.js';
 import { handleInitOrDoctor } from './cli/init.js';
 import { handleStart } from './cli/start.js';
 import { handleWorkspace } from './cli/workspace.js';
@@ -27,8 +27,14 @@ Usage:
   rig config preview <port|clear>
   rig git identity <name> <email> [workspace]
   rig git identity clear [workspace]
-  rig wecom setup [--manual]
-  rig wecom bind <bot-id> <owner-user-id>
+  rig channel list
+  rig channel setup [id] [args...]
+  rig channel bind <id> [args...]
+  rig channel use <id>
+  rig channel remove <id>
+  rig channel doctor [id]
+  rig wecom setup [args...]  (compatibility alias)
+  rig wecom bind [args...]   (compatibility alias)
   rig workspace add <name> <path>
   rig workspace use <name>
   rig workspace <init|activate|start|stop|restart|app-activate|app-start|app-stop|app-restart|app-clean|status|doctor|rebuild|recreate> [name]
@@ -42,7 +48,7 @@ Usage:
   rig mcp list
   rig mcp add <name> <url> | -- <command> [args...]
   rig mcp remove <name>
-  rig plugin <list|enable|disable> [id] [workspace]
+  rig plugin <list|enable|disable|doctor|install|uninstall> [id|pkg|dir] [workspace]
   rig ask [-i <image>]... <message>
   rig task <id>
   rig logs [--follow] [--task <id>]
@@ -55,13 +61,15 @@ async function main(args: string[]) {
   if (command === 'task' && action && args.length === 2) { console.log(JSON.stringify(await taskHistory(action), null, 2)); return; }
   if (command === 'mcp-bridge' && action) return bridge(action);
 
+  const { loadExternalPlugins } = await import('./plugins/loader.js');
+  await loadExternalPlugins();
   const settings = await config();
   if (command === 'doctor' || command === 'init') return handleInitOrDoctor(command, args, settings);
   if (command === 'model' && await handleModel(action, args, settings)) return;
   if (command === 'role' && await handleRole(action, args, settings, name)) return;
   if (command === 'git' && await handleGit(action, args, settings)) return;
   if (command === 'config' && await handleConfig(action, name, settings)) return;
-  if (command === 'feishu') throw new Error('飞书接入暂未开放');
+  if (command === 'channel' && await handleChannel(action, args, settings)) return;
   if (command === 'wecom' && await handleWeCom(action, args, settings, name, path)) return;
   if (command === 'codex' && await handleCodex(action, name, args, settings)) return;
   if (command === 'mcp' && await handleMcp(action, args, settings)) return;

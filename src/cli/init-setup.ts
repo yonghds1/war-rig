@@ -1,7 +1,8 @@
 import { realpath, stat } from 'node:fs/promises';
 import { basename, relative, isAbsolute, sep } from 'node:path';
+import { chooseChannel } from '../channels/index.js';
 import { home, save, type Config } from '../core/config.js';
-import { chooseChannel, prompt } from '../channels/wecom/setup.js';
+import { prompt } from '../core/prompt.js';
 
 export async function addWorkspace(settings: Config, name: string, path: string, select = false) {
   if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(name) || Object.hasOwn(settings.workspaces, name)) throw new Error('工作区名称无效或已存在');

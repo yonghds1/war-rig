@@ -1,7 +1,9 @@
-import { setupWeCom } from '../channels/wecom/setup.js';
-import { effectivePreviewPort, home, mcpServerName, parsePreviewPort, save, workspace, type Config, type McpServerConfig } from '../core/config.js';
+import { chooseChannel, getChannelPlugin, listChannels, resolveConfiguredChannel } from '../channels/index.js';
+import { effectivePreviewPort, getChannelConfig, home, mcpServerName, parsePreviewPort, removeChannelConfig, save, setChannelConfig, workspace, type Config, type McpServerConfig } from '../core/config.js';
+import { prompt } from '../core/prompt.js';
 import { modelAlias, modelOptions, resolveRoles, roleId } from '../core/roles.js';
-import { BUILTIN_PLUGINS, resolvePluginServer } from '../plugins/index.js';
+import { getPlugin, listPlugins, resolvePluginServer } from '../plugins/index.js';
+import { getPluginSource, installExternalPlugin, listInstalledChannelPlugins, loadExternalPlugins, uninstallExternalPlugin } from '../plugins/loader.js';
 import { active } from '../sandbox/index.js';
 import { gitIdentity } from './init-setup.js';
 
@@ -99,17 +101,72 @@ export async function handleConfig(action: string | undefined, name: string | un
   return false;
 }
 
-export async function handleWeCom(action: string | undefined, args: string[], settings: Config, name?: string, path?: string): Promise<boolean> {
+export async function handleChannel(action: string | undefined, args: string[], settings: Config): Promise<boolean> {
+  if (action === 'list') {
+    if (args.length !== 2) throw new Error('用法：rig channel list');
+    const selected = resolveConfiguredChannel(settings)?.id;
+    for (const plugin of listChannels()) {
+      const configured = plugin.isConfigured(getChannelConfig(settings, plugin.id));
+      console.log(`${plugin.id}  ${plugin.label}  [${configured ? '已配置' : '未配置'}${selected === plugin.id ? '，当前' : ''}]${plugin.description ? `  ${plugin.description}` : ''}`);
+    }
+    return true;
+  }
+  if (action === 'setup' && args.length === 2) {
+    await chooseChannel(settings);
+    return true;
+  }
+  if (action !== 'setup' && action !== 'bind' && action !== 'use' && action !== 'remove' && action !== 'doctor') return false;
+
+  const id = args[2];
+  if (action === 'doctor') {
+    if (args.length > 3) throw new Error('用法：rig channel doctor [id]');
+    const plugin = id ? getChannelPlugin(id) : undefined;
+    if (id && !plugin) throw new Error(`未知渠道：${id}，运行 rig channel list 查看可用渠道`);
+    for (const channel of plugin ? [plugin] : listChannels()) {
+      const current = getChannelConfig(settings, channel.id);
+      try {
+        const configured = channel.isConfigured(current);
+        const result = channel.doctor
+          ? await channel.doctor(current)
+          : { ok: configured, message: configured ? '已配置' : `未配置，运行 rig channel setup ${channel.id}` };
+        console.log(`${channel.label}：${result.ok ? '正常' : '异常'}，${result.message}`);
+      } catch {
+        console.log(`${channel.label}：异常，诊断失败`);
+      }
+    }
+    return true;
+  }
+
+  if (!id || ((action === 'use' || action === 'remove') && args.length !== 3)) {
+    throw new Error(`用法：rig channel ${action} <id>${action === 'setup' || action === 'bind' ? ' [args...]' : ''}`);
+  }
+  const plugin = getChannelPlugin(id);
+  if (!plugin) throw new Error(`未知渠道：${id}，运行 rig channel list 查看可用渠道`);
+  const current = getChannelConfig(settings, id);
   if (action === 'setup') {
-    if (!await setupWeCom(settings, args.includes('--manual'))) console.log('已取消绑定。');
-    return true;
+    if (!plugin.setup) throw new Error(`${plugin.label} 不支持交互配置`);
+    const value = await plugin.setup({ prompt }, args.slice(3), current);
+    if (value === undefined) {
+      console.log('已取消配置。');
+      return true;
+    }
+    setChannelConfig(settings, id, value);
+  } else if (action === 'bind') {
+    if (!plugin.bind) throw new Error(`${plugin.label} 不支持命令行绑定`);
+    setChannelConfig(settings, id, await plugin.bind(args.slice(3), current));
+  } else if (action === 'use') {
+    if (!current || !plugin.isConfigured(current)) throw new Error(`${plugin.label} 尚未配置，请运行 rig channel setup ${id}`);
+    setChannelConfig(settings, id, current);
+  } else {
+    removeChannelConfig(settings, id);
   }
-  if (action === 'bind' && name && path) {
-    settings.wecom = { botId: name, user: path };
-    await save(home, 'config.json', settings);
-    return true;
-  }
-  return false;
+  await save(home, 'config.json', settings);
+  return true;
+}
+
+export async function handleWeCom(action: string | undefined, args: string[], settings: Config, _name?: string, _path?: string): Promise<boolean> {
+  if (!action) return false;
+  return handleChannel(action, ['channel', action, 'wecom', ...args.slice(2)], settings);
 }
 
 export async function handleMcp(action: string | undefined, args: string[], settings: Config): Promise<boolean> {
@@ -155,12 +212,60 @@ export async function handleMcp(action: string | undefined, args: string[], sett
 }
 
 export async function handlePlugin(action: string | undefined, args: string[], settings: Config): Promise<boolean> {
+  if (action === 'install') {
+    if (args.length !== 3) throw new Error('用法：rig plugin install <pkg|dir>');
+    const result = await installExternalPlugin(args[2]);
+    console.log(`已安装 ${result.kind} 插件 ${result.id}：${result.location}`);
+    return true;
+  }
+  if (action === 'uninstall') {
+    if (args.length !== 3) throw new Error('用法：rig plugin uninstall <id>');
+    const id = args[2];
+    await uninstallExternalPlugin(id);
+    delete settings.mcpServers?.[id];
+    for (const [name, servers] of Object.entries(settings.workspaceMcpServers ?? {})) {
+      delete servers[id];
+      if (!Object.keys(servers).length) delete settings.workspaceMcpServers![name];
+    }
+    for (const [name, ids] of Object.entries(settings.workspaceDisabledPlugins ?? {})) {
+      const remaining = ids.filter(value => value !== id);
+      if (remaining.length) settings.workspaceDisabledPlugins![name] = remaining;
+      else delete settings.workspaceDisabledPlugins![name];
+    }
+    removeChannelConfig(settings, id);
+    await save(home, 'config.json', settings);
+    console.log(`已卸载插件 ${id}`);
+    return true;
+  }
+  if (action === 'doctor') {
+    if (args.length > 3) throw new Error('用法：rig plugin doctor [id]');
+    const id = args[2];
+    const loaded = await loadExternalPlugins();
+    const plugin = id ? getPlugin(id) : undefined;
+    if (id && !plugin) throw new Error(`未知或加载失败的 MCP 插件：${id}`);
+    let failed = loaded.errors.length > 0;
+    for (const entry of plugin ? [plugin] : listPlugins()) {
+      try {
+        const result = entry.doctor
+          ? await entry.doctor({ settings })
+          : { ok: true, message: '插件已注册，未声明额外诊断' };
+        console.log(`${entry.id}：${result.ok ? '正常' : '异常'}，${result.message}`);
+        if (!result.ok) failed = true;
+      } catch (error) {
+        console.log(`${entry.id}：异常，${error instanceof Error ? error.message : String(error)}`);
+        failed = true;
+      }
+    }
+    if (failed) throw new Error('插件诊断失败，请检查以上原因');
+    return true;
+  }
   if (action === 'list') {
+    if (args.length !== 2) throw new Error('用法：rig plugin list');
     const ws = settings.current && settings.workspaces[settings.current] ? workspace(settings) : undefined;
     const wsPlugins = ws ? settings.workspaceMcpServers?.[ws.name] ?? {} : {};
     const disabled = new Set(ws ? settings.workspaceDisabledPlugins?.[ws.name] ?? [] : []);
     const spec = ws ? await active(ws).catch(() => undefined) : undefined;
-    for (const plugin of Object.values(BUILTIN_PLUGINS)) {
+    for (const plugin of listPlugins()) {
       const matched = ws && !disabled.has(plugin.id) ? await plugin.detect?.(ws, spec) : false;
       const scope = settings.mcpServers?.[plugin.id]
         ? 'global'
@@ -171,16 +276,19 @@ export async function handlePlugin(action: string | undefined, args: string[], s
         : matched
         ? `auto:${ws!.name}`
         : 'idle';
-      console.log(`${plugin.id}  [${scope}]  ${plugin.description}`);
+      console.log(`${plugin.id}  [${scope}]  [${getPluginSource(plugin.id) === 'builtin' ? 'builtin' : 'external'}]  ${plugin.description}`);
+    }
+    for (const channel of listInstalledChannelPlugins()) {
+      console.log(`${channel.id}  [channel]  [external]  ${channel.description}`);
     }
     return true;
   }
   if (action === 'enable' || action === 'disable') {
     const id = args[2];
     const wsName = args[3];
-    const plugin = id ? BUILTIN_PLUGINS[id] : undefined;
+    const plugin = id ? getPlugin(id) : undefined;
     if (!plugin || args.length > 4) {
-      throw new Error(`用法：rig plugin ${action} <${Object.keys(BUILTIN_PLUGINS).join('|')}> [workspace]`);
+      throw new Error(`用法：rig plugin ${action} <${listPlugins().map(entry => entry.id).join('|')}> [workspace]`);
     }
     const ws = workspace(settings, wsName);
     const current = { ...(settings.workspaceMcpServers?.[ws.name] ?? {}) };
@@ -188,7 +296,7 @@ export async function handlePlugin(action: string | undefined, args: string[], s
     if (action === 'enable') {
       disabledSet.delete(plugin.id);
       const previewUrl = `http://127.0.0.1:${effectivePreviewPort(settings, ws.name)}`;
-      current[plugin.id] = resolvePluginServer(plugin, { ws, previewUrl });
+      current[plugin.id] = await resolvePluginServer(plugin, { ws, previewUrl, settings });
     } else {
       delete current[plugin.id];
       disabledSet.add(plugin.id);

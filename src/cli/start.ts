@@ -1,12 +1,12 @@
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { clearLine, createInterface, cursorTo, emitKeypressEvents, type Key } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { resolveConfiguredChannel, type ChannelConnection } from '../channels/index.js';
 import { parseInteractiveInput, type IncomingAttachment } from '../core/attachments.js';
 import { isPasteKey, readClipboardImage } from '../core/clipboard.js';
-import { effectivePreviewPort, home, save, workspace, type Config } from '../core/config.js';
+import { effectivePreviewPort, getChannelConfig, home, save, workspace, type Config } from '../core/config.js';
 import { openLog } from '../core/logs.js';
 import { TaskOutbox, taskNoticeSummary } from '../core/outbox.js';
 import { Runtime } from '../runtime/index.js';
@@ -20,13 +20,13 @@ export async function handleStart(args: string[], settings: Config, version: str
     await save(home, 'config.json', settings);
   }
   const log = await openLog(ws);
-  const binding = settings.wecom;
   const channelPlugin = resolveConfiguredChannel(settings);
+  const channelConfig = channelPlugin ? getChannelConfig(settings, channelPlugin.id) : undefined;
   const shutdown = new AbortController();
   const terminal = !!(process.stdin.isTTY && process.stdout.isTTY);
   const hasChannel = Boolean(channelPlugin);
-  const channelLabel = channelPlugin?.label ?? '企微';
-  // With a channel, non-interactive stdin can close while the listener stays online.
+  const channelLabel = channelPlugin?.label ?? '聊天渠道';
+  // 配置渠道后，即使非交互 stdin 关闭也要保持监听。
   const input = terminal || !hasChannel ? createInterface({ input: process.stdin, output: process.stdout, terminal }) : undefined;
   const sanitize = (text: string) => text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
   const printLine = (raw: string) => {
@@ -47,7 +47,7 @@ export async function handleStart(args: string[], settings: Config, version: str
   let delivered = '';
   let notices = Promise.resolve();
   const sync = () => {
-    const target = binding?.chat ?? binding?.user;
+    const target = channelPlugin?.defaultTarget(channelConfig);
     const connection = channel;
     const summary = stage;
     if (!online || !target || !connection || !summary || summary === delivered) return;
@@ -56,11 +56,11 @@ export async function handleStart(args: string[], settings: Config, version: str
       if (connection !== channel || !online) return;
       await connection.send(target, `[${ws.name}] ${summary}`);
     }).catch(() => {
-      log.record('企微启动进度发送失败');
+      log.record(`${channelLabel}启动进度发送失败`);
       if (delivered === summary) delivered = '';
     });
   };
-  const outbox = binding ? new TaskOutbox(join(home, 'outbox', createHash('sha256').update(JSON.stringify([binding.botId, binding.user])).digest('hex'))) : undefined;
+  const outbox = channelPlugin && channelConfig ? new TaskOutbox(join(home, 'outbox', channelPlugin.outboxKey(channelConfig))) : undefined;
   let flushing: Promise<void> | undefined;
   let dirty = false;
   const flushTaskNotices = () => {
@@ -69,9 +69,9 @@ export async function handleStart(args: string[], settings: Config, version: str
     const connection = channel;
     dirty = false;
     flushing = outbox.flush(async notice => {
-      if (connection !== channel || !online || shutdown.signal.aborted) throw new Error('企微不在线');
+      if (connection !== channel || !online || shutdown.signal.aborted) throw new Error(`${channelLabel}不在线`);
       await connection.send(notice.chat, notice.text);
-    }).catch(() => { log.record('企微任务通知待补发'); }).finally(() => {
+    }).catch(() => { log.record(`${channelLabel}任务通知待补发`); }).finally(() => {
       flushing = undefined;
       if (dirty) flushTaskNotices();
     });
@@ -80,7 +80,12 @@ export async function handleStart(args: string[], settings: Config, version: str
     print(`${chat === localChat ? '' : `[${channelLabel}] `}Furiosa > ${text}`);
     if (chat !== localChat) {
       if (!channel || !online) throw new Error(`${channelLabel}连接未就绪`);
-      await channel.send(chat, text, options);
+      if (!channelPlugin?.capabilities?.images && options?.images?.length) {
+        log.record(`${channelLabel}不支持图片，已降级为仅发送文本`);
+        await channel.send(chat, text);
+      } else {
+        await channel.send(chat, text, options);
+      }
     }
   }, log.record, async (chat, text) => {
     if (chat === localChat) { print(text); return; }
@@ -112,11 +117,11 @@ export async function handleStart(args: string[], settings: Config, version: str
   const incoming = new Set<Promise<void>>();
   const stagedAttachments: IncomingAttachment[] = [];
   let pasting = false;
-  const submit = (chat: string, text: string, id = randomUUID() as string, attachments?: IncomingAttachment[]) => {
+  const submit = (chat: string, text: string, id = randomUUID() as string, attachments?: IncomingAttachment[], channelId?: string) => {
     if ((!text.trim() && !attachments?.length) || shutdown.signal.aborted) return;
     if (pendingTurns === 0) turnStartedAt = Date.now();
     pendingTurns++;
-    const turn = runtime.receive({ id, chat, text, ...(attachments?.length ? { attachments } : {}) }).catch(error => {
+    const turn = runtime.receive({ id, chat, text, ...(attachments?.length ? { attachments } : {}), ...(channelId ? { channelId } : {}) }).catch(error => {
       const detail = error instanceof Error ? error.message.split('\n')[0] : '';
       log.record(`主会话处理失败：${detail}`);
       print(`主会话处理失败 ${detail}`);
@@ -291,13 +296,13 @@ export async function handleStart(args: string[], settings: Config, version: str
     if (!shutdown.signal.aborted) progress('无法确认沙盒状态，仍可对话；请检查 rig workspace status');
   });
   const listen = async () => {
-    if (!channelPlugin) return;
+    if (!channelPlugin || !channelConfig) return;
     while (!shutdown.signal.aborted) {
-      const started = channelPlugin.connect(settings, {
+      const started = channelPlugin.connect(channelConfig, {
         onMessage: message => {
           const tags = message.attachments?.map((item, index) => formatAttachmentTag(index + 1, item.kind, item.name)).join(' ');
           printLine([`[${channelPlugin.label}] 你 >`, ...(message.text ? [sanitize(message.text)] : []), ...(tags ? [tags] : [])].join(' '));
-          submit(message.chat, message.text, `${channelPlugin.id}:${message.id}`, message.attachments);
+          submit(message.chat, message.text, `${channelPlugin.id}:${message.id}`, message.attachments, message.channelId ?? channelPlugin.id);
         },
         onReady: () => {
           online = true;

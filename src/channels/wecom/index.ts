@@ -1,26 +1,50 @@
-import type { Config } from '../../core/config.js';
-import type { ChannelHandlers, ChannelPlugin } from '../types.js';
+import { createHash } from 'node:crypto';
+import { CHANNEL_API_VERSION, type ChannelPlugin } from '../../sdk/channel.js';
 import { WeCom } from './client.js';
+import { pairWeCom } from './setup.js';
 
-export const wecomChannel: ChannelPlugin = {
+export type WeComConfig = { botId: string; user: string; chat?: string; secret?: string };
+
+export const wecomChannel: ChannelPlugin<WeComConfig> = {
+  apiVersion: CHANNEL_API_VERSION,
   id: 'wecom',
   label: '企微',
-  isConfigured(settings: Config) {
-    const secret = process.env.RIG_WECOM_SECRET || settings.wecom?.secret;
-    return Boolean(settings.wecom && secret);
+  description: '企业微信长连接机器人私聊',
+  capabilities: { images: true, files: false, richText: true },
+  isConfigured(channelConfig) {
+    const secret = process.env.RIG_WECOM_SECRET || channelConfig?.secret;
+    return Boolean(channelConfig?.botId && channelConfig.user && secret);
   },
-  connect(settings: Config, handlers: ChannelHandlers) {
-    const binding = settings.wecom;
-    const secret = process.env.RIG_WECOM_SECRET || binding?.secret;
-    if (!binding || !secret) return undefined;
+  defaultTarget(channelConfig) {
+    return channelConfig?.chat ?? channelConfig?.user;
+  },
+  outboxKey(channelConfig) {
+    return createHash('sha256').update(JSON.stringify([channelConfig?.botId, channelConfig?.user])).digest('hex');
+  },
+  setup(ctx, args) {
+    return pairWeCom(ctx, args.includes('--manual'));
+  },
+  async bind(args, current) {
+    const [botId, user, ...extra] = args;
+    if (!botId || !user || extra.length) throw new Error('用法：rig channel bind wecom <bot-id> <owner-user-id>');
+    return { botId, user, ...(botId === current?.botId && current.secret ? { secret: current.secret } : {}) };
+  },
+  async doctor(channelConfig) {
+    return this.isConfigured(channelConfig)
+      ? { ok: true, message: '已配置，运行 rig start 检查连接' }
+      : { ok: false, message: '缺少 Bot ID、接收用户或 Secret，请运行 rig channel setup wecom，或配置 RIG_WECOM_SECRET' };
+  },
+  connect(channelConfig, handlers) {
+    const secret = process.env.RIG_WECOM_SECRET || channelConfig?.secret;
+    if (!this.isConfigured(channelConfig) || !secret) return undefined;
     const client = new WeCom();
     const done = client.run(
-      binding.botId,
+      channelConfig.botId,
       secret,
-      binding.user,
-      handlers.onMessage,
+      channelConfig.user,
+      message => handlers.onMessage({ ...message, channelId: 'wecom' }),
       handlers.onReady,
-      handlers.onImageError,
+      (message, error) => handlers.onImageError?.({ ...message, channelId: 'wecom' }, error),
     );
     return { connection: client, done };
   },

@@ -10,7 +10,7 @@ export type GitIdentity = { name: string; email: string };
 export type CodexConnection = { url: string; model: string; keyEnv: string };
 
 export type McpServerConfig =
-  | { command: string; args?: string[]; env?: Record<string, string> }
+  | { command: string; args?: string[]; env?: Record<string, string>; allowedHostEnv?: string[] }
   | { url: string; headers?: Record<string, string> };
 
 export const mcpServerName = /^[a-zA-Z][a-zA-Z0-9_-]{0,40}$/;
@@ -47,7 +47,26 @@ export interface Config {
   workspaceMcpServers?: Record<string, Record<string, McpServerConfig>>;
   workspaceDisabledPlugins?: Record<string, string[]>;
   workspaces: Record<string, string>;
+  activeChannel?: string;
+  channels?: Record<string, Record<string, unknown>>;
   wecom?: { botId: string; user: string; chat?: string; secret?: string };
+}
+
+export function getChannelConfig<T extends Record<string, unknown> = Record<string, unknown>>(settings: Config, id: string): T | undefined {
+  if (settings.channels && Object.hasOwn(settings.channels, id)) return settings.channels[id] as T;
+  return id === 'wecom' ? settings.wecom as T | undefined : undefined;
+}
+
+export function setChannelConfig(settings: Config, id: string, value: Record<string, unknown>, activate = true) {
+  settings.channels = { ...settings.channels, [id]: value };
+  if (activate) settings.activeChannel = id;
+  if (id === 'wecom') delete settings.wecom;
+}
+
+export function removeChannelConfig(settings: Config, id: string) {
+  if (settings.channels) delete settings.channels[id];
+  if (id === 'wecom') delete settings.wecom;
+  if (settings.activeChannel === id) delete settings.activeChannel;
 }
 export async function read<T>(path: string, fallback: T): Promise<T> {
   try { return JSON.parse(await readFile(path, 'utf8')) as T; }
