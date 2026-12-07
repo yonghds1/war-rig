@@ -106,3 +106,42 @@ const fs = require('node:fs');
     assert.equal((await settings()).reuseHostCodex, false);
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
+
+test('relay preserves backoff and trace headers, bounds and redacts diagnostics without retrying', async () => {
+  const { startCodexRelay } = await import('../dist/agents/codex-relay.js');
+  let calls = 0;
+  let large = false;
+  const upstream = createServer((req, res) => {
+    calls++;
+    req.resume();
+    req.on('end', () => res.writeHead(503, {
+      'content-type': 'application/json', 'retry-after': '42', 'x-cpa-trace-id': 'trace-fixture',
+      'set-cookie': 'private=value',
+    }).end(JSON.stringify({error:{message: large ? 'x'.repeat(10000) : 'auth_unavailable: no auth available; Bearer upstream-fixture-key api_key=private-value sk-private-key'}})));
+  });
+  let relay;
+  try {
+    await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+    relay = await startCodexRelay({model:'fixture',url:new URL(`http://127.0.0.1:${upstream.address().port}/v1/responses`),key:'upstream-fixture-key',id:'fixture'});
+    const post = () => fetch(relay.url.replace('host.docker.internal','127.0.0.1')+'/responses', {
+      method:'POST',headers:{authorization:`Bearer ${relay.token}`,'content-type':'application/json'},body:JSON.stringify({model:'fixture'}),
+    });
+    const response = await post();
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get('retry-after'), '42');
+    assert.equal(response.headers.get('x-cpa-trace-id'), 'trace-fixture');
+    assert.equal(response.headers.get('set-cookie'), null);
+    const body = await response.text();
+    assert.match(body, /auth_unavailable/);
+    assert.doesNotMatch(body, /upstream-fixture-key|private-value|sk-private-key/);
+    assert.equal(calls, 1);
+    large = true;
+    const bounded = await (await post()).text();
+    assert.ok(bounded.length < 1200);
+    assert.match(bounded, /diagnostic too large/);
+    assert.equal(calls, 2);
+  } finally {
+    await relay?.close();
+    await new Promise(resolve => { upstream.close(resolve); upstream.closeAllConnections(); });
+  }
+});

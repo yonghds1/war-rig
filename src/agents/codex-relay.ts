@@ -36,6 +36,35 @@ export async function hostCodex(): Promise<HostCodex> {
 
 function loopback(url: URL) { return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname); }
 
+async function gatewayDiagnostic(response: Awaited<ReturnType<typeof fetch>>, secrets: string[]) {
+  const reader = response.body?.getReader();
+  if (!reader) return 'Host model gateway rejected the request';
+  const timer = setTimeout(() => { void reader.cancel().catch(() => {}); }, 2000);
+  try {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > 8192) return 'Host model gateway rejected the request (diagnostic too large)';
+      chunks.push(Buffer.from(value));
+    }
+    const error = JSON.parse(Buffer.concat(chunks).toString('utf8'))?.error;
+    if (!error || typeof error.message !== 'string') return 'Host model gateway rejected the request';
+    let message = error.message;
+    for (const secret of secrets) message = message.split(secret).join('[REDACTED]');
+    return message.replace(/Bearer\s+\S+|\bsk-[A-Za-z0-9_.-]+/gi, '[REDACTED]')
+      .replace(/(?:api[_-]?key|token|password|secret)\s*[=:]\s*[^\s,;"}]+/gi, '[REDACTED]')
+      .replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 1000);
+  } catch {
+    return 'Host model gateway rejected the request';
+  } finally {
+    clearTimeout(timer);
+    await reader.cancel().catch(() => {});
+  }
+}
+
 export async function startCodexRelay(profile: HostCodex) {
   const token = randomBytes(32).toString('hex');
   const expected = Buffer.from(`Bearer ${token}`);
@@ -66,8 +95,14 @@ export async function startCodexRelay(profile: HostCodex) {
         headers: { authorization: `Bearer ${profile.key}`, 'content-type': 'application/json', accept: 'text/event-stream, application/json' },
       });
       if (!upstream.ok) {
-        await upstream.body?.cancel();
-        res.writeHead(upstream.status >= 300 && upstream.status < 400 ? 502 : upstream.status).end('Host model gateway rejected the request');
+        const headers: Record<string, string> = { 'content-type': 'application/json' };
+        for (const name of ['retry-after', 'x-request-id', 'openai-request-id', 'x-cpa-trace-id']) {
+          const value = upstream.headers.get(name);
+          if (value && value.length <= 256 && /^[\x20-\x7e]+$/.test(value) && !value.includes(profile.key) && !value.includes(token)) headers[name] = value;
+        }
+        const message = await gatewayDiagnostic(upstream, [profile.key, token]);
+        res.writeHead(upstream.status >= 300 && upstream.status < 400 ? 502 : upstream.status, headers)
+          .end(JSON.stringify({ error: { message, type: 'gateway_error' } }));
         return;
       }
       res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' });
