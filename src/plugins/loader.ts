@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import { getChannelPlugin, isBuiltinChannel, registerChannel, unregisterChannel } from '../channels/index.js';
 import { home, mcpServerName, type McpServerConfig } from '../core/config.js';
 import { confined } from '../sandbox/spec.js';
-import type { ChannelPlugin } from '../sdk/channel.js';
+import { CHANNEL_API_VERSION, type ChannelPlugin } from '../sdk/channel.js';
 import { PLUGIN_API_VERSION, type RigMcpPlugin, type WorkspaceEnvKey } from '../sdk/plugin.js';
 import { BUILTIN_PLUGINS, getPlugin, getRegisteredPluginSource, registerPlugin, unregisterPlugin } from './index.js';
 
@@ -101,9 +101,10 @@ async function loadDirectory(location: string, root: string, packageName?: strin
     const module = await import(url.href);
     value = module.default ?? module.plugin ?? module.channel;
     if (!object(value) || value.id !== manifest.id) throw new Error(`插件入口必须导出与 manifest id 一致的 plugin/channel 对象：${manifest.id}`);
-    if (value.apiVersion !== undefined && value.apiVersion !== PLUGIN_API_VERSION) throw new Error(`插件 API 版本不兼容：${value.apiVersion}`);
+    const expectedVersion = manifest.kind === 'channel' ? CHANNEL_API_VERSION : PLUGIN_API_VERSION;
+    if ((manifest.kind === 'channel' || value.apiVersion !== undefined) && value.apiVersion !== expectedVersion) throw new Error(`插件 API 版本不兼容：${value.apiVersion}`);
   } else value = { ...manifest };
-  const plugin: Record<string, unknown> = { ...manifest, ...(value as Record<string, unknown>), apiVersion: PLUGIN_API_VERSION };
+  const plugin: Record<string, unknown> = { ...manifest, ...(value as Record<string, unknown>), apiVersion: manifest.kind === 'channel' ? CHANNEL_API_VERSION : PLUGIN_API_VERSION };
   let registered = true;
   if (manifest.kind === 'mcp') {
     validateOptions(plugin);

@@ -65,7 +65,7 @@ test('loadExternalPlugins loads static/dynamic MCP, scoped npm packages, and cha
     }));
     await writeFile(join(localChannel, 'channel.mjs'), `
       export const channel = {
-        apiVersion: 1,
+        apiVersion: 2,
         id: 'ext-chat',
         label: '扩展渠道',
         description: 'External chat channel',
@@ -109,16 +109,23 @@ test('loadExternalPlugins loads static/dynamic MCP, scoped npm packages, and cha
       mcpServer: { command: 'node' },
     }));
 
+    const legacyChannel = join(root, 'local', 'unversioned-chat');
+    await mkdir(legacyChannel, { recursive: true });
+    await writeFile(join(legacyChannel, 'rig-plugin.json'), JSON.stringify({ apiVersion: 1, id: 'unversioned-chat', kind: 'channel', description: '旧渠道', entry: './channel.mjs' }));
+    await writeFile(join(legacyChannel, 'channel.mjs'), `export default { id: 'unversioned-chat', label: '旧渠道', isConfigured: () => true, defaultTarget: () => 'chat', outboxKey: () => 'old', connect: () => undefined };`);
+
     const res = await loadExternalPlugins(root);
     assert.deepEqual(res.loaded.map(item => item.id).sort(), ['ext-chat', 'ext-dynamic', 'ext-static']);
-    assert.equal(res.errors.length, 3);
+    assert.equal(res.errors.length, 4);
+    assert.equal(getChannelPlugin('unversioned-chat'), undefined);
     assert.match(res.errors.map(e => e.message).join('\n'), /路径穿越/);
     assert.match(res.errors.map(e => e.message).join('\n'), /版本不兼容/);
     assert.match(res.errors.map(e => e.message).join('\n'), /冲突/);
 
     assert.ok(getPlugin('ext-static'));
     assert.ok(getPlugin('ext-dynamic'));
-    assert.ok(getChannelPlugin('ext-chat'));
+    assert.equal(getChannelPlugin('ext-chat')?.apiVersion, 2);
+    assert.equal(getPlugin('ext-static')?.apiVersion, 1);
     assert.equal(getPluginSource('ext-static'), localStatic);
     assert.equal(getPluginSource('ext-dynamic'), npmScoped);
 
@@ -188,7 +195,7 @@ test('rig plugin install, list, enable, doctor, uninstall and external channel C
     }));
     await writeFile(join(srcChannel, 'channel.mjs'), `
       export default {
-        apiVersion: 1,
+        apiVersion: 2,
         id: 'cli-chat',
         label: '测试外部渠道',
         description: 'External CLI test channel',

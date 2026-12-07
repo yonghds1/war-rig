@@ -1,6 +1,16 @@
 import type { Workspace } from '../sandbox/index.js';
 
-export type Send = (chat: string, text: string, options?: { images?: string[] }) => Promise<void>;
+export type Send = (chat: string, text: string, options?: { images?: string[]; suppressDisplay?: boolean }) => Promise<void>;
+
+export type ReplyContext = { id: string; workspace: string; chat: string; channelId?: string };
+export type ReplyDisplayEvent = ReplyContext & {
+  type: 'delta' | 'complete' | 'abort';
+  text: string;
+  revision: number;
+  delta?: string;
+};
+// 返回 true 表示展示端已接收事件，不表示远端渠道投递成功。
+export type ReplyObserver = (event: ReplyDisplayEvent) => boolean | void;
 
 export type Execution = {
   id: string;

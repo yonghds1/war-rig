@@ -136,6 +136,7 @@ export class CodexAppServerSession {
     images?: { hostPath: string }[];
     signal: AbortSignal;
     onActivity?: () => void;
+    onTextDelta?: (text: string) => void;
   }): Promise<{ reply: string; threadId: string }> {
     const threadId = this.threadId;
     if (!threadId || !this.proc) {
@@ -147,9 +148,12 @@ export class CodexAppServerSession {
     }
     let reply = '';
     let activeTurnId: string | undefined;
+    let settled = false;
+    const earlyEvents: RpcResponse[] = [];
 
     return await new Promise((resolve, reject) => {
       const cleanup = () => {
+        settled = true;
         this.turnListener = undefined;
         options.signal.removeEventListener('abort', onAbort);
       };
@@ -166,9 +170,18 @@ export class CodexAppServerSession {
       }
       options.signal.addEventListener('abort', onAbort, { once: true });
 
-      this.turnListener = msg => {
+      const handleEvent = (msg: RpcResponse) => {
+        if (settled) return;
+        const params = msg.params;
+        const turn = params?.turn as { id?: string } | undefined;
+        const eventTurnId = params?.turnId ?? turn?.id;
+        if (params?.threadId !== undefined && params.threadId !== threadId) return;
+        if (eventTurnId !== activeTurnId) return;
         options.onActivity?.();
-        if (msg.method === 'item/completed') {
+        if (msg.method === 'item/agentMessage/delta' || msg.method === 'item/agent_message/delta') {
+          const delta = msg.params?.delta;
+          if (typeof delta === 'string') options.onTextDelta?.(delta);
+        } else if (msg.method === 'item/completed') {
           const item = msg.params?.item as { type?: string; text?: unknown } | undefined;
           if (item?.type === 'agentMessage' && typeof item.text === 'string') {
             reply = item.text;
@@ -184,13 +197,29 @@ export class CodexAppServerSession {
         }
       };
 
+      this.turnListener = msg => {
+        if (!activeTurnId) {
+          earlyEvents.push(msg);
+          return;
+        }
+        handleEvent(msg);
+      };
+
       void this.request('turn/start', {
         threadId,
         input,
         ...(this.config.model ? { model: this.config.model } : {}),
       }, 15_000).then(res => {
-        activeTurnId = (res.turn as { id?: string } | undefined)?.id;
+        const id = (res.turn as { id?: string } | undefined)?.id;
+        if (!id) throw new Error('app-server 未返回 turn id');
+        if (settled) {
+          void this.request('turn/interrupt', { threadId, turnId: id }, 2000).catch(() => {});
+          return;
+        }
+        activeTurnId = id;
+        for (const msg of earlyEvents.splice(0)) handleEvent(msg);
       }).catch(err => {
+        if (settled) return;
         cleanup();
         reject(err instanceof Error ? err : new Error(String(err)));
       });

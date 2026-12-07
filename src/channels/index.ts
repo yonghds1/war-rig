@@ -12,7 +12,7 @@ export function listChannels(): ChannelPlugin[] {
 }
 
 export function registerChannel<TConfig extends Record<string, unknown>>(plugin: ChannelPlugin<TConfig>): void {
-  if (plugin.apiVersion !== undefined && plugin.apiVersion !== CHANNEL_API_VERSION) {
+  if (plugin.apiVersion !== CHANNEL_API_VERSION) {
     throw new Error(`渠道 ${plugin.id} 的 API 版本不兼容：${plugin.apiVersion}`);
   }
   if (getChannelPlugin(plugin.id)) throw new Error(`渠道已注册：${plugin.id}`);

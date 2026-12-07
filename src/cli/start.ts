@@ -3,13 +3,14 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { clearLine, createInterface, cursorTo, emitKeypressEvents, type Key } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { resolveConfiguredChannel, type ChannelConnection } from '../channels/index.js';
+import { resolveConfiguredChannel, type ChannelConnection, type ReplyCapability } from '../channels/index.js';
 import { parseInteractiveInput, type IncomingAttachment } from '../core/attachments.js';
 import { isPasteKey, readClipboardImage } from '../core/clipboard.js';
 import { effectivePreviewPort, getChannelConfig, home, save, workspace, type Config } from '../core/config.js';
 import { openLog } from '../core/logs.js';
 import { TaskOutbox, taskNoticeSummary } from '../core/outbox.js';
 import { Runtime } from '../runtime/index.js';
+import type { ReplyDisplayEvent } from '../runtime/types.js';
 import { activate, active, app, previewUrls, workspaceProgress } from '../sandbox/index.js';
 
 export async function handleStart(args: string[], settings: Config, version: string) {
@@ -29,13 +30,61 @@ export async function handleStart(args: string[], settings: Config, version: str
   // 配置渠道后，即使非交互 stdin 关闭也要保持监听。
   const input = terminal || !hasChannel ? createInterface({ input: process.stdin, output: process.stdout, terminal }) : undefined;
   const sanitize = (text: string) => text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
+  let lastOutputAt = Date.now();
+  let terminalStreamActive = false;
+  let streamLabel = '';
+  let streamCommitted = false;
+  const finishTerminalStream = () => {
+    if (!terminalStreamActive) return;
+    terminalStreamActive = false;
+    process.stdout.write('\n');
+    if (!shutdown.signal.aborted) input?.prompt(true);
+  };
   const printLine = (raw: string) => {
+    finishTerminalStream();
     if (terminal && !shutdown.signal.aborted) { clearLine(process.stdout, 0); cursorTo(process.stdout, 0); }
     console.log(raw);
     if (terminal && !shutdown.signal.aborted) input?.prompt(true);
   };
-  let lastOutputAt = Date.now();
   const print = (text: string) => { lastOutputAt = Date.now(); printLine(sanitize(text)); };
+  const replyLabel = (event: ReplyDisplayEvent) => {
+    if (event.chat === localChat) return '';
+    return event.channelId
+      ? `[${event.channelId} · ${event.workspace}] `
+      : `[${event.workspace}] `;
+  };
+  const observeReply = (event: ReplyDisplayEvent) => {
+    if (!terminal) return false;
+    const label = replyLabel(event);
+    if (event.type === 'delta') {
+      if (!terminalStreamActive || streamLabel !== label) {
+        finishTerminalStream();
+        if (label) process.stdout.write(sanitize(label));
+        streamLabel = label;
+        streamCommitted = false;
+        terminalStreamActive = true;
+      }
+      process.stdout.write(sanitize(event.delta ?? ''));
+      lastOutputAt = Date.now();
+      return true;
+    }
+    if (event.type === 'complete') {
+      if (!terminalStreamActive) {
+        if (label) process.stdout.write(sanitize(label));
+        process.stdout.write(sanitize(event.text) + '\n');
+        streamCommitted = true;
+        lastOutputAt = Date.now();
+        if (!shutdown.signal.aborted) input?.prompt(true);
+        return true;
+      }
+      streamCommitted = true;
+      finishTerminalStream();
+      lastOutputAt = Date.now();
+      return true;
+    }
+    finishTerminalStream();
+    return true;
+  };
   const formatAttachmentTag = (index: number, kind: IncomingAttachment['kind'] = 'image', name?: string) => {
     const label = kind === 'file' ? `[文件#${index}${name ? `:${sanitize(name)}` : ''}]` : `[图片#${index}]`;
     return terminal && !process.env.NO_COLOR ? `\x1b[36m${label}\x1b[0m` : label;
@@ -54,7 +103,7 @@ export async function handleStart(args: string[], settings: Config, version: str
     delivered = summary;
     notices = notices.then(async () => {
       if (connection !== channel || !online) return;
-      await connection.send(target, `[${ws.name}] ${summary}`);
+      await connection.notify(target, `[${ws.name}] ${summary}`);
     }).catch(() => {
       log.record(`${channelLabel}启动进度发送失败`);
       if (delivered === summary) delivered = '';
@@ -70,21 +119,21 @@ export async function handleStart(args: string[], settings: Config, version: str
     dirty = false;
     flushing = outbox.flush(async notice => {
       if (connection !== channel || !online || shutdown.signal.aborted) throw new Error(`${channelLabel}不在线`);
-      await connection.send(notice.chat, notice.text);
+      await connection.notify(notice.chat, notice.text);
     }).catch(() => { log.record(`${channelLabel}任务通知待补发`); }).finally(() => {
       flushing = undefined;
       if (dirty) flushTaskNotices();
     });
   };
   const runtime = new Runtime(settings, async (chat, text, options) => {
-    print(`${chat === localChat ? '' : `[${channelLabel}] `}Furiosa > ${text}`);
+    if (!options?.suppressDisplay) print(`${chat === localChat ? '' : `[${channelLabel}] `}Furiosa > ${text}`);
     if (chat !== localChat) {
       if (!channel || !online) throw new Error(`${channelLabel}连接未就绪`);
       if (!channelPlugin?.capabilities?.images && options?.images?.length) {
         log.record(`${channelLabel}不支持图片，已降级为仅发送文本`);
-        await channel.send(chat, text);
+        await channel.notify(chat, text);
       } else {
-        await channel.send(chat, text, options);
+        await channel.notify(chat, text, options);
       }
     }
   }, log.record, async (chat, text) => {
@@ -96,7 +145,7 @@ export async function handleStart(args: string[], settings: Config, version: str
   }, text => {
     log.record(text);
     print(`[沙盒] ${text}`);
-  });
+  }, observeReply);
   let pendingTurns = 0;
   let turnStartedAt: number | undefined;
   const heartbeat = terminal ? setInterval(() => {
@@ -117,16 +166,16 @@ export async function handleStart(args: string[], settings: Config, version: str
   const incoming = new Set<Promise<void>>();
   const stagedAttachments: IncomingAttachment[] = [];
   let pasting = false;
-  const submit = (chat: string, text: string, id = randomUUID() as string, attachments?: IncomingAttachment[], channelId?: string) => {
+  const submit = (chat: string, text: string, id = randomUUID() as string, attachments?: IncomingAttachment[], channelId?: string, reply?: ReplyCapability) => {
     if ((!text.trim() && !attachments?.length) || shutdown.signal.aborted) return;
     if (pendingTurns === 0) turnStartedAt = Date.now();
     pendingTurns++;
-    const turn = runtime.receive({ id, chat, text, ...(attachments?.length ? { attachments } : {}), ...(channelId ? { channelId } : {}) }).catch(error => {
+    const turn = runtime.receive({ id, chat, text, ...(attachments?.length ? { attachments } : {}), ...(channelId ? { channelId } : {}), ...(reply ? { reply } : {}) }).catch(error => {
       const detail = error instanceof Error ? error.message.split('\n')[0] : '';
       log.record(`主会话处理失败：${detail}`);
       print(`主会话处理失败 ${detail}`);
       if (chat !== localChat && channel && online && !shutdown.signal.aborted) {
-        void channel.send(chat, `主会话处理失败：${detail || '未知错误'}`).catch(() => {});
+        void channel.notify(chat, `主会话处理失败：${detail || '未知错误'}`).catch(() => {});
       }
     }).finally(() => {
       pendingTurns = Math.max(0, pendingTurns - 1);
@@ -302,7 +351,7 @@ export async function handleStart(args: string[], settings: Config, version: str
         onMessage: message => {
           const tags = message.attachments?.map((item, index) => formatAttachmentTag(index + 1, item.kind, item.name)).join(' ');
           printLine([`[${channelPlugin.label}] 你 >`, ...(message.text ? [sanitize(message.text)] : []), ...(tags ? [tags] : [])].join(' '));
-          submit(message.chat, message.text, `${channelPlugin.id}:${message.id}`, message.attachments, message.channelId ?? channelPlugin.id);
+          submit(message.chat, message.text, `${channelPlugin.id}:${message.id}`, message.attachments, message.channelId ?? channelPlugin.id, message.reply);
         },
         onReady: () => {
           online = true;
@@ -315,7 +364,7 @@ export async function handleStart(args: string[], settings: Config, version: str
           const detail = error instanceof Error ? error.message.split('\n')[0] : '未知错误';
           print(`[${channelPlugin.label}] 图片处理失败：${detail}`);
           log.record(`${channelPlugin.label}图片下载或解密失败：${detail}`);
-          void channel?.send(message.chat, `图片接收失败：${detail}`).catch(() => {});
+          void channel?.notify(message.chat, `图片接收失败：${detail}`).catch(() => {});
         },
       });
       if (!started) break;

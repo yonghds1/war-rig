@@ -947,7 +947,10 @@ rl.on('line', line => {
     turnSeq++;
     const txt = req.params.input[0].text;
     console.log(JSON.stringify({ id: req.id, result: { turn: { id: 'turn-' + turnSeq, status: 'inProgress' } } }));
-    console.log(JSON.stringify({ method: 'item/completed', params: { item: { type: 'agentMessage', text: 'reply-' + turnSeq + ':' + txt } } }));
+    const reply = 'reply-' + turnSeq + ':' + txt;
+    console.log(JSON.stringify({ method: 'item/agentMessage/delta', params: { delta: reply.slice(0, 6), itemId: 'item-' + turnSeq, threadId: 'thr-1', turnId: 'turn-' + turnSeq } }));
+    console.log(JSON.stringify({ method: 'item/agentMessage/delta', params: { delta: reply.slice(6), itemId: 'item-' + turnSeq, threadId: 'thr-1', turnId: 'turn-' + turnSeq } }));
+    console.log(JSON.stringify({ method: 'item/completed', params: { threadId: 'thr-1', turnId: 'turn-' + turnSeq, item: { type: 'agentMessage', text: reply } } }));
     console.log(JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'turn-' + turnSeq, status: 'completed' } } }));
   }
 });
@@ -961,10 +964,12 @@ rl.on('line', line => {
     try {
       const tid = await session.ensureReady();
       assert.equal(tid, 'thr-1');
-      const r1 = await session.runTurn({ prompt: 'hi', signal: AbortSignal.timeout(5000) });
+      const deltas = [];
+      const r1 = await session.runTurn({ prompt: 'hi', signal: AbortSignal.timeout(5000), onTextDelta: delta => deltas.push(delta) });
       const r2 = await session.runTurn({ prompt: 'status', signal: AbortSignal.timeout(5000) });
       assert.equal(r1.reply, 'reply-1:hi');
       assert.equal(r2.reply, 'reply-2:status');
+      assert.deepEqual(deltas, ['reply-', '1:hi']);
       const boots = (await readFile(bootLog, 'utf8')).trim().split('\n');
       assert.equal(boots.length, 1);
     } finally {

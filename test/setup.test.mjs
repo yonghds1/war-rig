@@ -217,7 +217,7 @@ test('WeCom uploads images with the AI Bot chunked protocol and degrades gracefu
   console.warn = (...args) => warnings.push(args.map(String).join(' '));
   try {
     await ready;
-    await client.send('user1', 'hi', { images: [imagePath] });
+    await client.notify('user1', 'hi', { images: [imagePath] });
 
     assert.deepEqual(frames.map(frame => frame.cmd).slice(0, 7), [
       'aibot_subscribe',
@@ -255,9 +255,9 @@ test('WeCom uploads images with the AI Bot chunked protocol and degrades gracefu
     assert.equal(imageSend.image.media_id, 'media-1');
 
     uploadFailure = 40001;
-    await client.send('user1', 'upload fails', { images: [imagePath] });
+    await client.notify('user1', 'upload fails', { images: [imagePath] });
     uploadFailure = undefined;
-    await client.send('user1', 'missing image', { images: [join(base, 'missing.png')] });
+    await client.notify('user1', 'missing image', { images: [join(base, 'missing.png')] });
 
     const imageSends = frames.filter(frame => frame.cmd === 'aibot_send_msg' && frame.body?.msgtype === 'image');
     assert.equal(imageSends.length, 1);
@@ -268,6 +268,58 @@ test('WeCom uploads images with the AI Bot chunked protocol and degrades gracefu
     await done.catch(() => {});
     await new Promise(resolve => server.close(resolve));
     await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('WeCom reply capability sends a throttled stream with the callback req_id', async () => {
+  const { WeCom } = await import('../dist/channels/wecom/client.js');
+  const frames = [];
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
+  let peer;
+  server.on('connection', socket => {
+    peer = socket;
+    socket.on('message', raw => {
+      const frame = JSON.parse(raw.toString());
+      frames.push(frame);
+      socket.send(JSON.stringify({ cmd: frame.cmd, headers: { req_id: frame.headers.req_id }, errcode: 0, body: {} }));
+    });
+  });
+  const { port } = server.address();
+  const client = new WeCom(`ws://127.0.0.1:${port}`);
+  let received;
+  let markReady;
+  const ready = new Promise(resolve => { markReady = resolve; });
+  const done = client.run('bot-id', 'secret', 'user1', message => { received = message; }, markReady);
+  try {
+    await ready;
+    peer.send(JSON.stringify({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'inbound-req' },
+      body: { msgid: 'message-1', chatid: 'user1', chattype: 'single', msgtype: 'text', from: { userid: 'user1' }, text: { content: 'hello' } },
+    }));
+    const deadline = Date.now() + 3000;
+    while (!received && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(received?.reply);
+    const session = received.reply.createSession();
+    session.publish({ type: 'text_delta', delta: '你好', text: '你好', revision: 1 });
+    session.publish({ type: 'text_delta', delta: '，世界', text: '你好，世界', revision: 2 });
+    const updateDeadline = Date.now() + 5000;
+    while (!frames.some(frame => frame.cmd === 'aibot_respond_msg') && Date.now() < updateDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await session.complete({ text: '你好，世界', revision: 3 });
+    const streamFrames = frames.filter(frame => frame.cmd === 'aibot_respond_msg');
+    assert.ok(streamFrames.length >= 1);
+    assert.ok(streamFrames.every(frame => frame.headers.req_id === 'inbound-req'));
+    assert.equal(new Set(streamFrames.map(frame => frame.body.stream.id)).size, 1);
+    assert.equal(streamFrames.at(-1).body.stream.content, '你好，世界');
+    assert.equal(streamFrames.at(-1).body.stream.finish, true);
+    assert.ok(streamFrames.some(frame => frame.body.stream.finish === false));
+  } finally {
+    client.close();
+    await done.catch(() => {});
+    await new Promise(resolve => server.close(resolve));
   }
 });
 

@@ -5,6 +5,8 @@ import { EnvHttpProxyAgent, fetch as undiciFetch } from 'undici';
 import WebSocket from 'ws';
 import type { AttachmentKind, IncomingAttachment } from '../../core/attachments.js';
 import { PermanentNoticeError } from '../../core/outbox.js';
+import type { ReplyCapability } from '../../sdk/channel.js';
+import { WeComReplies } from './reply.js';
 
 export interface WeComMedia {
   kind: AttachmentKind;
@@ -22,6 +24,7 @@ export interface Message {
   attachments?: IncomingAttachment[];
   remoteImages?: WeComMedia[];
   sender?: string;
+  reply?: ReplyCapability;
 }
 
 interface WeComMixedItem {
@@ -55,6 +58,27 @@ interface Frame {
 }
 
 const MAX_REMOTE_MEDIA_BYTES = 10 * 1024 * 1024;
+const MAX_NOTICE_BYTES = 20_480;
+const NOTICE_PART_INTERVAL_MS = 2_100;
+
+function* noticeParts(text: string): Generator<string> {
+  let start = 0;
+  let offset = 0;
+  let bytes = 0;
+  // 按 Unicode 码点累计 UTF-8 字节，避免切断中文或 emoji 的代理对。
+  // 直接切原字符串，不添加分片标记，拼接后必须与完整回答完全一致。
+  for (const character of text) {
+    const size = Buffer.byteLength(character, 'utf8');
+    if (bytes + size > MAX_NOTICE_BYTES) {
+      yield text.slice(start, offset);
+      start = offset;
+      bytes = 0;
+    }
+    offset += character.length;
+    bytes += size;
+  }
+  yield text.slice(start);
+}
 
 function extractWeComContent(content: WeComContent | undefined): { text: string; media: WeComMedia[] } {
   if (!content) return { text: '', media: [] };
@@ -167,14 +191,44 @@ export const downloadWeComMedia = downloadWeComImages;
 
 export class WeCom {
   private socket: WebSocket;
-  private pending = new Map<string, (frame: Frame) => void>();
+  private pending = new Map<string, { resolve: (frame: Frame) => void; reject: (error: Error) => void }>();
+  // 超时或发送失败后不能复用该 id；迟到 ACK 没有序列号可安全关联。
+  private poisoned = new Set<string>();
   private ready = false;
+  private disconnected?: Error;
+  private replies = new WeComReplies(async (reqId, streamId, snapshot, finish) => {
+    if (!this.ready) throw new Error('企微连接未就绪');
+    await this.request('aibot_respond_msg', {
+      msgtype: 'stream',
+      stream: { id: streamId, content: snapshot.text, finish },
+    }, reqId);
+  });
+
+  reply(reqId: string): ReplyCapability {
+    if (!this.ready) throw new Error('企微连接未就绪');
+    return this.replies.reply(reqId);
+  }
 
   constructor(url = 'wss://openws.work.weixin.qq.com') {
     this.socket = new WebSocket(url, {
       handshakeTimeout: 10000,
       perMessageDeflate: false,
     });
+    this.socket.on('close', () => this.disconnect(new Error('企微 WebSocket 已断开')));
+    this.socket.on('error', error => {
+      this.disconnect(new Error(`企微 WebSocket 失败（${error.message}）`));
+      this.socket.terminate();
+    });
+  }
+
+  private disconnect(error: Error) {
+    if (this.disconnected) return;
+    this.disconnected = error;
+    this.ready = false;
+    for (const request of this.pending.values()) request.reject(error);
+    this.pending.clear();
+    this.replies.close(error);
+    this.poisoned.clear();
   }
 
   async run(
@@ -191,24 +245,27 @@ export class WeCom {
       try {
         const frame = JSON.parse(event.data) as Frame;
         const message = this.ready ? incoming(frame, user) : undefined;
-        if (message) {
-          if (message.remoteImages?.length) {
-            const remote = message.remoteImages;
+        const replyMessage = message && frame.headers?.req_id
+          ? { ...message, reply: this.replies.capture(frame.headers.req_id) }
+          : message;
+        if (replyMessage) {
+          if (replyMessage.remoteImages?.length) {
+            const remote = replyMessage.remoteImages;
             void downloadWeComImages(remote).then(
               attachments => {
-                const { remoteImages: _removed, ...rest } = message;
+                const { remoteImages: _removed, ...rest } = replyMessage;
                 onMessage({ ...rest, attachments });
               },
-              error => onImageError(message, error),
+              error => onImageError(replyMessage, error),
             );
           } else {
-            onMessage(message);
+            onMessage(replyMessage);
           }
         } else if (this.ready && frame.cmd === 'aibot_msg_callback' && frame.body?.chattype === 'single' &&
             (user === undefined || frame.body?.from?.userid === user)) {
           console.warn('忽略未支持的企微消息帧', { msgtype: frame.body?.msgtype, keys: Object.keys(frame.body ?? {}) });
         } else if (frame.headers?.req_id && typeof frame.errcode === 'number') {
-          this.pending.get(frame.headers.req_id)?.(frame);
+          this.pending.get(frame.headers.req_id)?.resolve(frame);
         }
       } catch { console.error('企微消息解析失败'); }
     });
@@ -220,15 +277,26 @@ export class WeCom {
         this.socket.once('close', () => reject(new Error('企微 WebSocket 在握手完成前关闭')));
       });
       await this.request('aibot_subscribe', { bot_id: botId, secret });
+      if (this.disconnected) throw this.disconnected;
       this.ready = true;
       onReady?.();
       timer = setInterval(() => { void this.request('ping').catch(() => this.close()); }, 30000);
       await closed;
     } finally { clearInterval(timer); this.close(); }
   }
-  close() { this.ready = false; this.socket.close(); }
-  async send(chat: string, text: string, options?: { images?: string[] }): Promise<void> {
-    await this.request('aibot_send_msg', { chatid: chat, msgtype: 'markdown', markdown: { content: text } });
+  close() {
+    this.disconnect(new Error('企微连接已关闭'));
+    if (this.socket.readyState === WebSocket.CONNECTING) this.socket.terminate();
+    else this.socket.close();
+  }
+  async notify(chat: string, text: string, options?: { images?: string[] }): Promise<void> {
+    let first = true;
+    for (const content of noticeParts(text)) {
+      // 仅长通知分片间节流，并等上一片确认；失败直接上抛，不吞错或重试。
+      if (!first) await new Promise<void>(resolve => setTimeout(resolve, NOTICE_PART_INTERVAL_MS));
+      await this.request('aibot_send_msg', { chatid: chat, msgtype: 'markdown', markdown: { content } });
+      first = false;
+    }
     for (const image of options?.images ?? []) {
       try {
         const mediaId = await this.uploadImage(image);
@@ -264,14 +332,26 @@ export class WeCom {
     if (!mediaId) throw new Error('企微图片上传完成失败：缺少 media_id');
     return mediaId;
   }
-  private async request(cmd: string, body?: object): Promise<Frame> {
-    const id = randomUUID();
+  private async request(cmd: string, body?: object, requestId?: string): Promise<Frame> {
+    const id = requestId ?? randomUUID();
+    if (this.disconnected) throw this.disconnected;
+    if (this.socket.readyState !== WebSocket.OPEN) throw new Error('企微 WebSocket 未连接');
+    if (this.poisoned.has(id)) throw new Error('企微 req_id 已失效，不能复用');
+    if (this.pending.has(id)) throw new Error('企微 req_id 已有请求等待确认');
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const frame = await new Promise<Frame>((resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(`企微 ${cmd} 超时`)), 10000);
-        this.pending.set(id, resolve);
-        this.socket.send(JSON.stringify({ cmd, headers: { req_id: id }, body }));
+        const ambiguous = (error: Error) => {
+          if (requestId) this.poisoned.add(id);
+          reject(error);
+        };
+        timer = setTimeout(() => ambiguous(new Error(`企微 ${cmd} 超时`)), 10000);
+        this.pending.set(id, { resolve, reject });
+        try {
+          this.socket.send(JSON.stringify({ cmd, headers: { req_id: id }, body }), error => {
+            if (error) ambiguous(error);
+          });
+        } catch (error) { ambiguous(error instanceof Error ? error : new Error(String(error))); }
       });
       const code = frame.errcode;
       if (cmd === 'aibot_send_msg' && code === 45002) throw new PermanentNoticeError('企微拒绝任务通知：消息内容超长（45002）');

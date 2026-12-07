@@ -145,6 +145,22 @@ rig channel setup wecom
 
 看到「企业微信已连接，可以发送私聊消息」后，从绑定的企微账号私聊机器人，先发「调用 Rig 的 status 工具，告诉我当前执行状态」。收到回复后，可在已通过 `workspace doctor` 的测试工作区派发一次「读取 README，返回第一行标题」。正常情况下主会话先确认派发，结束后在原私聊汇报标题。用 `Ctrl+C` 停止 Rig。
 
+### 主会话流式回复与 channel 插件
+
+`rig start` 的交互终端现在会实时镜像本地输入和企业微信等渠道来源的主会话回答，并标注渠道与工作区；渠道投递和终端展示互不阻塞。终端展示通过 `ReplyObserver` 接收 `delta / complete / abort` 事件，后续 TUI 可替换同一展示接口。企业微信对带回复关联信息的用户消息采用原生流式回复：同一条回答持续更新，结束后提交最终正文。未产生文本增量时仍会发送完整回答。执行子 Agent 的进度、任务完成通知、启动进度、主动消息和 outbox 补发仍使用普通通知，不共享用户回答的流。
+
+Channel SDK 契约版本为 `CHANNEL_API_VERSION = 2`（导入入口：`@yonghds1/war-rig/sdk`）。这是破坏性更新：channel 入口必须显式声明 `apiVersion: 2`；缺省版本或旧版本将被拒绝。连接的 `send(chat, text, options)` 改为 `notify(chat, text, options)`，不提供旧接口别名。插件安装清单 `rig-plugin.json` 的版本仍为 `PLUGIN_API_VERSION = 1`，与入口导出的 channel 契约版本分别校验。
+
+插件在入站 `ChannelMessage.reply` 中提供临时的 `ReplyCapability`，其 `createSession()` 为本条消息创建一个 `ReplySession`：
+
+- `publish(event)`：非阻塞地接受可见文本事件。`text_delta` 同时提供新增 `delta`、当前完整 `text` 和递增的 `revision`；`text_snapshot` 表示正文修订。原生追加渠道可消费 delta，覆盖型渠道可直接使用完整 text，纯缓冲渠道可以不发送中间更新。
+- `complete({ text, revision })`：最终快照具有权威性，可能与中间正文不同；必须等待投递确认，失败则 reject，重复调用不能产生多条最终回复。
+- `abort(reason)`：尽力关闭已开始的远端流、取消待发更新并释放资源，不能将未完成的模型任务标为成功。
+
+插件负责平台节流、长度/时限、单请求在途、过期 revision 丢弃和断线失效；不能为每个 token 创建网络请求，也不能无限排队旧快照。`reply` 只在本进程和本条消息的生命周期内有效，不写入会话文件、任务记录或 outbox，也不作为 Agent 上下文传递。Runtime 不读取平台私有参数；不提供 reply 的插件继续在最终回答时调用普通 `notify`。流式能力创建、发布或最终投递失败时，Rig 尽力清理流，并通过当前普通通知路径发送完整回答；这不是跨重启恢复或 exactly-once 投递保证。
+
+企业微信插件把回调 `req_id` 和生成的 `stream.id` 封装在回复能力内部，通过 `aibot_respond_msg` 的 `stream` 类型发送累计正文，并用 `finish=true` 结束。普通 `notify` 仍使用 `aibot_send_msg`。本版本保守采用从回调接收起 5 分钟的回复能力有效期、20,480 UTF-8 字节正文预算和至少 2.1 秒的流式发送间隔；这是插件策略，不代表官方流式上限。官方当前说明为收到回调后 24 小时内可回复、首次流式发送起 10 分钟内结束；文档没有明确列出流式正文的字节上限，也未明确刷新如何计入频控。超过本版本流式预算时会尝试普通通知降级；普通通知按 Unicode 码点无损拆分为不超过 20,480 UTF-8 字节的分片，逐片确认并间隔至少 2.1 秒发送，保留完整正文。任意一片失败即上抛，不自动重试；仍受连接及频控约束，不保证 exactly-once 或离线恢复。具体协议见[企业微信官方文档](https://developer.work.weixin.qq.com/document/path/101463)。
+
 ## 可选的 Git 提交身份
 
 `rig init` 后可随时设置提交身份。工作区设置优先于全局设置，两者均未设置时，子 Agent 使用仓库和容器已有的 Git 配置。
@@ -185,3 +201,21 @@ rig model list
 模型解析优先级为：`dispatch` 显式传入的 `model` > 角色绑定（`rig role bind`；沙盒规划与未受单模型网关约束的派发若未单独绑定会继承 `main` 的角色绑定）> Rig 全局默认模型（`rig model default`）> 底层 CLI 自身默认配置（例如 `~/.codex/config.toml`）。未配置 `rig model default` 或角色绑定时，Rig 不传 `--model`，由 CLI 自身默认决定；可用 `rig model default <codex|claude> clear`、`rig role unbind <role>` 或 `rig model remove <codex|claude> <alias>` 恢复。若开启 `reuseHostCodex`，容器内 Codex 子 Agent 仍受宿主机 `~/.codex/config.toml` 授权网关的单模型边界约束。若使用 CLI 自身默认模型并切换了外部配置，可用 `rig workspace session-reset [name]` 重置工作区主会话以从新模型开启线程。
 
 每种 CLI 可注册多个模型别名。`rig role bind` 保存角色的全局模型偏好。同一 CLI 和模型可以用于多个角色。重启 `rig start` 后加载新的模型登记、默认模型和绑定。可以在企微发「让数据库工程师用 Codex 的 deep 模型检查本次变更」。实际派发仍要求该 CLI 在当前开发容器中通过验证。
+
+### 通过主 Agent 切换预览模式
+
+远程通过企业微信开发时，默认使用 **dev 热更新预览**；可直接对主 Agent 说“切换到构建版预览”或“切回 dev”。这是自然语言请求，不是固定快捷口令。
+
+- `dev` 与 `preview` 互斥运行，复用同一个容器入口端口、宿主映射和穿透地址，不需要分别制作应用镜像。首次默认 dev，后续启动/重启保留最后成功选择。
+- 执行 Agent 在项目内准备 `start/stop/health/status` 和 `switch dev|preview` 脚本，负责模式记录、进程管理、切换锁和验证；Rig 不硬编码项目构建命令或代理实现。主 Agent 通过 `dispatch` 执行切换，不在宿主机运行项目命令。
+- 切到 preview 先构建并校验产物，再停止旧服务、释放端口、启动新服务；页面和必要 API 健康检查通过才记录新模式。构建失败保留原服务；新模式启动失败则清理目标并尝试恢复旧模式，恢复失败必须明确报告。切换有短暂中断，不承诺零停机。
+- preview 使用构建产物（SSR 使用对应框架服务），但仍使用隔离的开发后端、数据和凭证；前后端通过同源入口访问，不能因此接入生产环境。
+- 老工作区需要先由执行 Agent 补齐并验证切换脚本，更新 Rig 不会自动改写已有项目。已有开发任务运行时仍遵守并发门禁。切换完成以容器内实测结果为准，`app_start` 就绪不代表公网穿透可用，也不单独证明当前模式。
+
+### 模型网关错误与执行失败恢复
+
+宿主 Codex 转发在上游非成功响应时保留状态码（重定向转为 502），仅转发 `Retry-After`、`X-Request-Id`、`OpenAI-Request-Id`、`X-CPA-Trace-Id` 安全头（可打印 ASCII、最多 256 字符且不含已知凭证）。不转发 Cookie、Location 或认证头。错误正文仅读取最多 8 KiB、等待最多 2 秒，只提取 JSON `error.message`，脱敏已知凭证、Bearer、常见密钥格式后最多返回 1000 字符；非 JSON、超限或读取异常使用通用错误。不返回请求正文。转发层不自动重试，已开始的流式响应失败仍断开连接，不重放。
+
+例如 `503 auth_unavailable` 加 `Retry-After: 42` 应保留建议等待时间和脱敏诊断；HTML 错误页不能原样传出。`test/codex-relay.test.mjs` 验证状态码、退避头、追踪头、脱敏、超限回退及不重试。
+
+开发执行失败并成功保存用户通知后，Rig 唤醒主 Agent 核查已落盘改动、实际进程和健康状态，再判断等待、修复或重新派发；不要求存在 `followUp`。原 `followUp` 仅作为未完成的背景，不直接执行成功后动作。停止任务及 Rig 关闭期间不触发这条恢复接力；恢复再次失败时应汇报阻断，不能无限重派。该机制不保证模型上游恢复，也不自动撤销项目改动。

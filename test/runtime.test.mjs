@@ -31,6 +31,58 @@ process.stdin.on('end', () => {
   }
 });
 
+test('runAgent forwards Codex text deltas without changing session handling', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'rig-stream-agent-'));
+  try {
+    const executable = join(cwd, 'fake-codex-stream');
+    await writeFile(executable, `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on('end', () => {
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'stream-session' }));
+  console.log(JSON.stringify({ type: 'response.output_text.delta', delta: '你好' }));
+  console.log(JSON.stringify({ type: 'response.output_text.delta', delta: '，世界' }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '你好，世界' } }));
+});
+`, { mode: 0o700 });
+    const events = [];
+    const deltas = [];
+    assert.equal(await runAgent({ provider: 'codex', executable, cwd, prompt: 'stream', onTextDelta: delta => deltas.push(delta) }, event => events.push(event)), 'stream-session');
+    assert.deepEqual(deltas, ['你好', '，世界']);
+    assert.deepEqual(events, [
+      { type: 'thread.started', thread_id: 'stream-session' },
+      { type: 'response.output_text.delta', delta: '你好' },
+      { type: 'response.output_text.delta', delta: '，世界' },
+      { type: 'item.completed', item: { type: 'agent_message', text: '你好，世界' } },
+    ]);
+  } finally {
+    await rm(cwd, { recursive: true });
+  }
+});
+
+test('runAgent forwards Codex text delta callback separately from event callback', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'rig-stream-delta-'));
+  try {
+    const executable = join(cwd, 'fake-codex-delta');
+    await writeFile(executable, `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on('end', () => {
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'delta-session' }));
+  console.log(JSON.stringify({ type: 'response.output_text.delta', delta: '片段一' }));
+  console.log(JSON.stringify({ type: 'reasoning.delta', delta: '不展示推理' }));
+  console.log(JSON.stringify({ type: 'command.output.delta', delta: '不展示命令输出' }));
+  console.log(JSON.stringify({ type: 'response.output_text.delta', delta: '片段二' }));
+});
+`, { mode: 0o700 });
+    const events = [];
+    const deltas = [];
+    assert.equal(await runAgent({ provider: 'codex', executable, cwd, prompt: 'stream', onTextDelta: delta => deltas.push(delta) }, event => events.push(event)), 'delta-session');
+    assert.deepEqual(deltas, ['片段一', '片段二']);
+    assert.equal(events.length, 5);
+  } finally {
+    await rm(cwd, { recursive: true });
+  }
+});
+
 test('Claude result errors fail even when the process exits successfully', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'rig-test-'));
   try {

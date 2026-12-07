@@ -21,6 +21,7 @@ export interface AgentRequest {
   options?: string[];
   launcher?: string[];
   env?: NodeJS.ProcessEnv;
+  onTextDelta?: (text: string) => void;
 }
 
 export function agentArgs(provider: Provider, sessionId?: string, hasImages = false): string[] {
@@ -169,6 +170,10 @@ export async function runAgent(request: AgentRequest,
       }
       if (request.provider === 'claude' && typeof event.session_id === 'string') {
         sessionId = event.session_id;
+      }
+      if (request.provider === 'codex' && (event.type === 'response.output_text.delta' || event.type === 'agent_message.delta')) {
+        const delta = event.delta;
+        if (typeof delta === 'string') request.onTextDelta?.(delta);
       }
       if (event.type === 'error' && typeof event.message === 'string') {
         eventError = event.message;

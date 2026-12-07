@@ -118,7 +118,7 @@ rl.on('line', line => {
     const text = req.params.input[0].text;
     const replyOk = reply => {
       console.log(JSON.stringify({ id: req.id, result: { turn: { id: 'turn-1', status: 'inProgress' } } }));
-      console.log(JSON.stringify({ method: 'item/completed', params: { item: { type: 'agentMessage', text: reply } } }));
+      console.log(JSON.stringify({ method: 'item/completed', params: { threadId: req.params.threadId, turnId: 'turn-1', item: { type: 'agentMessage', text: reply } } }));
       console.log(JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } }));
     };
     if (text.endsWith('dispatch-default') || text.endsWith('dispatch-explicit')) {

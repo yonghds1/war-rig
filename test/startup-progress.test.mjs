@@ -14,6 +14,9 @@ test('startup reports build phases; chat works but early dispatch is not queued'
     process.env.RIG_HOME = join(root, 'state');
     process.env.PATH = `${root}${delimiter}${before.PATH}`;
     process.env.FIXTURE_ROOT = root;
+    // 固定参数位置的 Docker 替身不接收宿主额外的凭证环境参数。
+    delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_BASE_URL;
     await mkdir(state, { recursive: true });
     await mkdir(join(root, 'code'));
     await writeFile(join(state, 'sandbox.json'), '{"version":1}');

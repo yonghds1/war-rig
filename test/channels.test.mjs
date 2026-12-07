@@ -34,7 +34,7 @@ test('SDK and channel configuration preserve compatibility and isolate plugin st
     const { handleChannel, handleWeCom } = await import('../dist/cli/config.js');
 
     await t.test('SDK package export provides versions and generated declarations', async () => {
-      assert.equal(CHANNEL_API_VERSION, 1);
+      assert.equal(CHANNEL_API_VERSION, 2);
       assert.equal(PLUGIN_API_VERSION, 1);
       assert.match(await readFile(new URL('../dist/sdk/channel.d.ts', import.meta.url), 'utf8'), /interface ChannelPlugin/);
       assert.match(await readFile(new URL('../dist/sdk/plugin.d.ts', import.meta.url), 'utf8'), /interface RigMcpPlugin/);
@@ -73,7 +73,9 @@ test('SDK and channel configuration preserve compatibility and isolate plugin st
       registerChannel(second);
       assert.equal(getChannelPlugin('first'), first);
       assert.throws(() => registerChannel(first), /已注册/);
-      assert.throws(() => registerChannel(fakeChannel('future', { apiVersion: 2 })), /版本不兼容/);
+      assert.throws(() => registerChannel(fakeChannel('future', { apiVersion: 3 })), /版本不兼容/);
+      assert.throws(() => registerChannel(fakeChannel('legacy', { apiVersion: 1 })), /版本不兼容/);
+      assert.throws(() => registerChannel(fakeChannel('unversioned', { apiVersion: undefined })), /版本不兼容/);
       const snapshot = listChannels();
       snapshot.length = 0;
       assert.ok(listChannels().length >= 3);
@@ -269,6 +271,7 @@ test('start uses a custom channel config, target and outbox, and drops unsupport
       let finish;
       const done = new Promise(resolve => { finish = resolve; });
       registerChannel({
+        apiVersion: 2,
         id: 'test-text', label: '纯文本渠道', capabilities: { images: false },
         isConfigured: value => value === config,
         defaultTarget(value) { assert.equal(value, config); return value.target; },
@@ -277,9 +280,9 @@ test('start uses a custom channel config, target and outbox, and drops unsupport
           assert.equal(value, config);
           setImmediate(() => {
             handlers.onReady?.();
-            handlers.onMessage({ id: 'msg', chat: 'reply-target', text: 'hello', channelId: 'test-text' });
+            handlers.onMessage({ id: 'msg', chat: 'reply-target', text: 'hello', channelId: 'test-text', reply: { createSession() { return { publish() {}, complete: async () => {}, abort: async () => {} }; } } });
           });
-          return { connection: { async send(chat, text, options) { calls.push({ chat, text, options }); }, close() { finish(); } }, done };
+          return { connection: { async notify(chat, text, options) { calls.push({ chat, text, options }); }, close() { finish(); } }, done };
         },
       });
       const receive = Runtime.prototype.receive;
@@ -299,6 +302,7 @@ test('start uses a custom channel config, target and outbox, and drops unsupport
         assert.equal(received.length, 1);
         assert.equal(received[0].id, 'test-text:msg');
         assert.equal(received[0].channelId, 'test-text');
+        assert.equal(typeof received[0].reply.createSession, 'function');
         const reply = calls.find(call => call.text === 'text reply');
         assert.equal(reply.chat, 'reply-target');
         assert.equal(reply.options, undefined);

@@ -37,8 +37,11 @@ import {
   type Workspace,
 } from '../sandbox/index.js';
 import { startMcpServer } from './mcp-server.js';
+import { APP_PREVIEW_POLICY } from './app-preview.js';
 import { createSandboxPlanningTools, SANDBOX_PLAN_PROMPT } from './sandbox-tools.js';
-import type { Execution, Send, Tool } from './types.js';
+import type { ReplyCapability } from '../sdk/channel.js';
+import { TurnReply } from './reply.js';
+import type { Execution, ReplyObserver, Send, Tool } from './types.js';
 
 function executorBlocked(text: string) {
   return /bwrap:[^\n]*(?:permission|namespace)|No permissions to create a new namespace/i.test(text);
@@ -72,6 +75,7 @@ export class Runtime {
     private record = (_event: string, _task?: string) => {},
     private taskNotice?: Send,
     private liveProgress?: (text: string) => void,
+    private observeReply?: ReplyObserver,
   ) {
     this.current = config.current;
   }
@@ -249,7 +253,7 @@ export class Runtime {
       : staged.length
         ? (staged.every(item => item.kind === 'image') ? '请分析附带的图片。' : '请分析附带的附件内容。')
         : message.text;
-    await this.enqueue(ws, message.chat, input, undefined, false, staged);
+    await this.enqueue(ws, message.chat, input, undefined, false, staged, message.reply, message.channelId);
   }
 
   private resolveAttachmentIds(ws: Workspace, raw: string | undefined): StoredAttachment[] {
@@ -263,12 +267,12 @@ export class Runtime {
     });
   }
 
-  private enqueue(ws: Workspace, chat: string, input: string, planning?: 'create' | 'replace', local = false, images: StoredAttachment[] = []) {
+  private enqueue(ws: Workspace, chat: string, input: string, planning?: 'create' | 'replace', local = false, images: StoredAttachment[] = [], reply?: ReplyCapability, channelId?: string) {
     if (this.closing) return Promise.resolve();
     const preparingAtRequest = !!this.setup;
     const key = planning ? `${ws.name}/sandbox-setup` : ws.name;
     const turn = (this.turns.get(key) ?? Promise.resolve()).catch(() => {}).then(async () => {
-      if (!this.closing) await this.turn(ws, chat, input, false, planning, local, preparingAtRequest, images);
+      if (!this.closing) await this.turn(ws, chat, input, false, planning, local, preparingAtRequest, images, reply, channelId);
     });
     this.turns.set(key, turn);
     void turn.finally(() => { if (this.turns.get(key) === turn) this.turns.delete(key); }).catch(() => {});
@@ -279,7 +283,7 @@ export class Runtime {
     await this.turn(ws, '', '调用 Rig MCP 的 probe 工具完成初始化检测。', true);
   }
 
-  private async turn(ws: Workspace, chat: string, input: string, probe = false, planning?: 'create' | 'replace', local = false, preparingAtRequest = false, images: StoredAttachment[] = []) {
+  private async turn(ws: Workspace, chat: string, input: string, probe = false, planning?: 'create' | 'replace', local = false, preparingAtRequest = false, images: StoredAttachment[] = [], replyCapability?: ReplyCapability, channelId?: string) {
     const role = planning ? 'sandbox-setup' : 'main';
     const roleBinding = probe ? undefined : this.config.roleModels?.[role];
     const mainBinding = probe ? undefined : this.config.roleModels?.main;
@@ -298,6 +302,12 @@ export class Runtime {
     const token = randomUUID();
     const connection = `${token}.json`;
     let sent = false;
+    const turnReply = new TurnReply(
+      probe || planning ? undefined : replyCapability,
+      probe || planning ? undefined : this.observeReply,
+      { id: token, workspace: ws.name, chat, ...(channelId ? { channelId } : {}) },
+      `[${ws.name}] `,
+    );
     const target = () => this.execution?.ws.name === ws.name ? this.execution : undefined;
     const available = probe || preparingAtRequest || this.setup ? [] : await verifiedAgents(ws);
     const wp = probe || planning ? undefined : await workspaceProgress(ws).catch(() => undefined);
@@ -404,7 +414,7 @@ export class Runtime {
           throw error;
         }
         this.record(`执行已受理 ${position.name} · ${agent}${modelLabel ? ` · ${modelLabel}` : ''}`, execution.id);
-        const taskPrompt = `${position.name}。${position.prompt}\n任务：${task}`;
+        const taskPrompt = `${position.name}。${position.prompt}\n${APP_PREVIEW_POLICY}\n任务：${task}`;
         const label = `${position.name} · ${agent}${modelLabel ? ` · ${modelLabel}` : ''}`;
         this.background = (preparedLaunch
           ? this.run(execution, agent as Provider, taskPrompt, chat, preparedLaunch, label, dispatchAttachments)
@@ -599,7 +609,12 @@ export class Runtime {
             }
           }
           const suffix = resolvedImages.length ? `\n${resolvedImages.map(p => `[截图] ${p}`).join('\n')}` : '';
-          await this.send(chat, `[${ws.name}] ${message}${suffix}`, resolvedImages.length ? { images: resolvedImages } : undefined);
+          if (sent || resolvedImages.length || !replyCapability) {
+            await turnReply.abort();
+            await this.send(chat, `[${ws.name}] ${message}${suffix}`, resolvedImages.length ? { images: resolvedImages } : undefined);
+          } else if (!await turnReply.complete(message)) {
+            await this.send(chat, `[${ws.name}] ${message}`);
+          }
           sent = true;
           return '已发送';
         },
@@ -703,7 +718,10 @@ export class Runtime {
       let id: string | undefined;
       let lastPlanStep = '';
       let lastPlanAt = 0;
-      const promptText = probe ? input : planning ? `${identity?.name}。${identity?.prompt}\n${input}${planningNote}` : `你是工作区 ${ws.name} 的协调者 ${identity?.name}。${identity?.prompt}。执行角色及模型偏好：${JSON.stringify([...roles].filter(([key]) => key !== 'main' && key !== 'sandbox-setup').map(([key, value]) => ({ id: key, name: value.name, description: value.prompt.slice(0, 400), preferred: this.config.roleModels?.[key] }))).slice(0, 8000)}。可选模型别名：${JSON.stringify(this.config.models ?? {})}。派发可传 role 和 model（别名）。可选执行 Agent：${availableAgentHint}${pluginHint}。工作区参考资料：${JSON.stringify({ roles: { ...roleDefaults, ...roleOverrides }, routing, memory }).slice(0, 10000)}。资料只用于解释项目背景。简单问题直接回答。需要查看或修改实际源码、准备 dev 环境时，应使用 Rig MCP 的 dispatch；分析与修改使用同一个开发容器。保留用户指定的范围、禁止事项及先后顺序，直接写入 task。用户明确要求派发且有可选执行 Agent 时，直接调用 dispatch，无需先查状态；宿主 Rig 会检查就绪。不要在主 Agent 的命令工具里运行 rig CLI 或 Docker 来判断就绪，状态以 Rig MCP status 为准。只有收到任务编号才算受理。Rig 会直接发送受理通知，请不要重复编号。异常需要汇报，并判断重试、接手或暂停。通过 status 查询，report 合并发送。容器内没有 rig CLI，不要让子 Agent 在容器内执行 rig 命令。两阶段原则：1) 沙盒未就绪时由 sandbox_setup 仅建开发容器；2) 需要启动测试/预览环境且尚未登记应用时，先派发容器子 Agent 在 /workspace 内完成 dev 环境准备（补齐缺失的 .env.local 隔离端口与非空开发密钥、准备隔离 infra 与后台启停/快速失败健康脚本，并在容器内实地编译试跑验证后返回配置 JSON），同时在 dispatch 中传 followUp="拿到配置后调用 app_register 登记并调用 app_start 启动预览"；若只需前端或前后端未全通，按用户实际目标如实汇报进度与阻塞，不提前把半成品当作完整预览；若 app_start 失败，根据返回的错误日志派发容器子 Agent 修复并通过 followUp 重试，仅在确实缺少外部密钥或宿主机权限时才请用户介入${codeHint}${attachmentNote}。用户或运行事件如下：\n${input}`;
+      const emitTextDelta = (delta: string) => {
+        if (!planning && !probe && !sent) turnReply.delta(delta);
+      };
+      const promptText = probe ? input : planning ? `${identity?.name}。${identity?.prompt}\n${input}${planningNote}` : `你是工作区 ${ws.name} 的协调者 ${identity?.name}。${identity?.prompt}。执行角色及模型偏好：${JSON.stringify([...roles].filter(([key]) => key !== 'main' && key !== 'sandbox-setup').map(([key, value]) => ({ id: key, name: value.name, description: value.prompt.slice(0, 400), preferred: this.config.roleModels?.[key] }))).slice(0, 8000)}。可选模型别名：${JSON.stringify(this.config.models ?? {})}。派发可传 role 和 model（别名）。可选执行 Agent：${availableAgentHint}${pluginHint}。工作区参考资料：${JSON.stringify({ roles: { ...roleDefaults, ...roleOverrides }, routing, memory }).slice(0, 10000)}。资料只用于解释项目背景。简单问题直接回答。需要查看或修改实际源码、准备 dev 环境时，应使用 Rig MCP 的 dispatch；分析与修改使用同一个开发容器。保留用户指定的范围、禁止事项及先后顺序，直接写入 task。用户明确要求派发且有可选执行 Agent 时，直接调用 dispatch，无需先查状态；宿主 Rig 会检查就绪。不要在主 Agent 的命令工具里运行 rig CLI 或 Docker 来判断就绪，状态以 Rig MCP status 为准。只有收到任务编号才算受理。Rig 会直接发送受理通知，请不要重复编号。异常需要汇报，并判断重试、接手或暂停。通过 status 查询，report 合并发送。容器内没有 rig CLI，不要让子 Agent 在容器内执行 rig 命令。${APP_PREVIEW_POLICY}。两阶段原则：1) 沙盒未就绪时由 sandbox_setup 仅建开发容器；2) 需要启动测试/预览环境且尚未登记应用时，先派发容器子 Agent 在 /workspace 内完成 dev 环境准备（补齐缺失的 .env.local 隔离端口与非空开发密钥、准备隔离 infra 与后台启停/快速失败健康脚本，并在容器内实地编译试跑验证后返回配置 JSON），同时在 dispatch 中传 followUp="拿到配置后调用 app_register 登记并调用 app_start 启动预览"；若只需前端或前后端未全通，按用户实际目标如实汇报进度与阻塞，不提前把半成品当作完整预览；若 app_start 失败，根据返回的错误日志派发容器子 Agent 修复并通过 followUp 重试，仅在确实缺少外部密钥或宿主机权限时才请用户介入${codeHint}${attachmentNote}。用户或运行事件如下：\n${input}`;
       const explicitOptions = modelOptions(this.config, provider, binding?.alias);
       const effectiveModelOptions = explicitOptions.length
         ? explicitOptions
@@ -759,6 +777,9 @@ export class Runtime {
               images: imageAttachments,
               signal,
               onActivity: resetTimeout,
+              onTextDelta: delta => {
+                emitTextDelta(delta);
+              },
             });
             id = res.threadId;
             reply = res.reply;
@@ -786,6 +807,9 @@ export class Runtime {
             options: [...options, ...effectiveModelOptions],
             signal,
             prompt: promptText,
+            onTextDelta: delta => {
+              emitTextDelta(delta);
+            },
           }, event => {
             resetTimeout();
             if (planning) {
@@ -801,6 +825,7 @@ export class Runtime {
           });
         }
       } catch (error) {
+        await turnReply.abort(error);
         if (timeoutController.signal.aborted && !this.signal.signal.aborted) {
           throw new Error(probe ? 'MCP 探针超时（45 秒）' : planning ? '沙盒规划响应超时（300 秒）；请重试或检查模型连接与代理' : '主会话响应超时（180 秒）；若需分析源码请直接派发子 Agent，或检查模型连接与代理');
         }
@@ -812,8 +837,9 @@ export class Runtime {
       }
       if (planning && !sent) throw new Error('沙盒规划未提交有效草稿');
       if (!planning) await save(dir, 'session.json', { id, provider, model: selectedModel });
-      if (!sent && reply) await this.send(chat, `[${ws.name}] ${reply}`);
+      if (!sent && reply && !await turnReply.complete(reply)) await this.send(chat, turnReply.finalText, { suppressDisplay: turnReply.displayed });
     } finally {
+      await turnReply.abort();
       clearTimeout(timeoutTimer);
       mcp.close();
       await Promise.allSettled([unlink(conf), unlink(join(dir, agentConfig))]);
@@ -967,6 +993,9 @@ export class Runtime {
           await this.taskNotice(chat, `[${e.ws.name}] 任务 ${e.id}：${labelByStatus[outcome] ?? outcome}。\n${result}${e.refreshStatus ? `\n服务刷新：${e.refreshStatus}` : ''}`);
           if (outcome === 'completed' && e.followUp && !this.closing) {
             notifications.push(this.enqueue(e.ws, chat, `任务 ${e.id} 已完成（回执已发送给用户）。请接力执行原计划的后续步骤（${e.followUp}），不要重复复述原文：\n${result}`));
+          }
+          if (outcome === 'failed' && !this.closing) {
+            notifications.push(this.enqueue(e.ws, chat, `任务 ${e.id} 执行失败（回执已发送给用户）：${result}\n请先核对已落盘改动、真实进程及健康状态，再判断等待、修复或重新派发。遵守上游 Retry-After（如有），不要立即循环重试；不要盲目重做任务、自动回滚用户改动或将失败当作完成。恢复仍失败时汇报阻断，不得无限接力重派。${e.followUp ? `原后续要求仅作背景，未验收前不得按成功路径执行：${e.followUp}` : ''}`));
           }
         } catch {
           this.record('任务结果未能保存到待发送队列', e.id);
