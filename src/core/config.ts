@@ -37,6 +37,7 @@ export interface Config {
   agents: Provider[];
   main?: Provider;
   models?: Partial<Record<Provider, Record<string, string>>>;
+  defaultModels?: Partial<Record<Provider, string>>;
   roleModels?: Record<string, { provider: Provider; alias: string }>;
   mainVerified?: Provider[];
   current?: string;

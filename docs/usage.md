@@ -177,7 +177,11 @@ mkdir -p .rig/roles
 printf '# 数据库工程师\n检查数据库结构变更与回滚方案，报告验证结果。\n' > .rig/roles/database-engineer.md
 rig role list
 rig model add codex deep '<你的 Codex 可用模型 ID>'
+rig model default codex '<你的默认 Codex 模型或别名>'
 rig role bind database-engineer codex deep
+rig model list
 ```
 
-每种 CLI 可注册多个模型别名。`rig role bind` 保存角色的全局模型偏好。同一 CLI 和模型可以用于多个角色。重启 `rig start` 后加载新的模型登记和绑定。可以在企微发「让数据库工程师用 Codex 的 deep 模型检查本次变更」。实际派发仍要求该 CLI 在当前开发容器中通过验证。
+模型解析优先级为：`dispatch` 显式传入的 `model` > 角色绑定（`rig role bind`；沙盒规划与未受单模型网关约束的派发若未单独绑定会继承 `main` 的角色绑定）> Rig 全局默认模型（`rig model default`）> 底层 CLI 自身默认配置（例如 `~/.codex/config.toml`）。未配置 `rig model default` 或角色绑定时，Rig 不传 `--model`，由 CLI 自身默认决定；可用 `rig model default <codex|claude> clear`、`rig role unbind <role>` 或 `rig model remove <codex|claude> <alias>` 恢复。若开启 `reuseHostCodex`，容器内 Codex 子 Agent 仍受宿主机 `~/.codex/config.toml` 授权网关的单模型边界约束。若使用 CLI 自身默认模型并切换了外部配置，可用 `rig workspace session-reset [name]` 重置工作区主会话以从新模型开启线程。
+
+每种 CLI 可注册多个模型别名。`rig role bind` 保存角色的全局模型偏好。同一 CLI 和模型可以用于多个角色。重启 `rig start` 后加载新的模型登记、默认模型和绑定。可以在企微发「让数据库工程师用 Codex 的 deep 模型检查本次变更」。实际派发仍要求该 CLI 在当前开发容器中通过验证。

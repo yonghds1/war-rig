@@ -1,3 +1,5 @@
+import { unlink } from 'node:fs/promises';
+import { join } from 'node:path';
 import { codexConnection, effectivePreviewPort, home, parsePreviewPort, save, workspace, type Config } from '../core/config.js';
 import { Runtime } from '../runtime/index.js';
 import {
@@ -16,6 +18,7 @@ import {
   refresh,
   running,
   sandboxReadiness,
+  stateDir,
 } from '../sandbox/index.js';
 import { addWorkspace } from './init-setup.js';
 
@@ -146,6 +149,13 @@ export async function handleWorkspace(args: string[], settings: Config): Promise
     }
     case 'stop': await app(ws, 'stop').catch(() => {}); if (await running(ws)) await execute('docker', ['stop', container(ws)]); return true;
     case 'recreate': await recreateContainer(ws); return true;
+    case 'session-reset': {
+      await unlink(join(stateDir(ws), 'session.json')).catch(error => {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      });
+      console.log(`已重置工作区 ${ws.name} 的主会话上下文，下次对话将重新开启会话`);
+      return true;
+    }
     case 'rebuild':
       if (await running(ws)) throw new Error('请先停止工作区');
       await active(ws);

@@ -18,9 +18,13 @@ const help = `Rig manages personal workspaces and coding agents.
 Usage:
   rig --version
   rig init [--agents codex,claude] [--skip-channel]
+  rig model list
   rig model add <codex|claude> <alias> <model>
+  rig model remove <codex|claude> <alias>
+  rig model default <codex|claude> <model|alias|clear>
   rig role list [workspace]
   rig role bind <role> <codex|claude> <alias>
+  rig role unbind <role>
   rig doctor
   rig config progress <minutes>
   rig config main <codex|claude>
@@ -37,7 +41,7 @@ Usage:
   rig wecom bind [args...]   (compatibility alias)
   rig workspace add <name> <path>
   rig workspace use <name>
-  rig workspace <init|activate|start|stop|restart|app-activate|app-start|app-stop|app-restart|app-clean|status|doctor|rebuild|recreate> [name]
+  rig workspace <init|activate|start|stop|restart|app-activate|app-start|app-stop|app-restart|app-clean|status|doctor|rebuild|recreate|session-reset> [name]
   rig workspace preview <port|clear> [name]
   rig workspace doctor [name] [--tools]
   rig workspace refresh <service> [name]

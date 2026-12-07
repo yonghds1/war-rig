@@ -8,7 +8,7 @@ import type { ChannelMessage as Message } from '../channels/types.js';
 import { stageAttachments, type StoredAttachment } from '../core/attachments.js';
 import { effectivePreviewPort, home, read, save, workspace, type Config } from '../core/config.js';
 import { anySignal } from '../core/signal.js';
-import { modelOptions, resolveRoles } from '../core/roles.js';
+import { defaultModelOptions, modelOptions, resolveRoles } from '../core/roles.js';
 import { writeTask } from '../core/tasks.js';
 import { getPlugin, resolveWorkspacePlugins } from '../plugins/index.js';
 import { loadExternalPlugins } from '../plugins/loader.js';
@@ -281,9 +281,11 @@ export class Runtime {
 
   private async turn(ws: Workspace, chat: string, input: string, probe = false, planning?: 'create' | 'replace', local = false, preparingAtRequest = false, images: StoredAttachment[] = []) {
     const role = planning ? 'sandbox-setup' : 'main';
-    const binding = probe ? undefined : this.config.roleModels?.[role];
-    const provider = binding?.provider ?? this.config.main;
+    const roleBinding = probe ? undefined : this.config.roleModels?.[role];
+    const mainBinding = probe ? undefined : this.config.roleModels?.main;
+    const provider = roleBinding?.provider ?? this.config.main;
     if (!provider) throw new Error('请先运行 rig init');
+    const binding = roleBinding ?? (planning && mainBinding?.provider === provider ? mainBinding : undefined);
     const dir = probe ? ws.root : planning ? join(stateDir(ws), 'sandbox-setup') : stateDir(ws);
     const roles = probe ? new Map() : await resolveRoles(ws.root);
     const identity = roles.get(role);
@@ -343,8 +345,18 @@ export class Runtime {
         if (!position || role === 'main' || role === 'sandbox-setup') throw new Error('请选择已登记的执行角色');
         const dispatchAttachments = this.resolveAttachmentIds(ws, [imageIds, attachmentIds].filter(Boolean).join(','));
         const preferred = this.config.roleModels?.[role];
-        const alias = model ?? (preferred?.provider === agent ? preferred.alias : undefined);
-        const options = modelOptions(this.config, agent as Provider, alias);
+        const mainPreferred = this.config.roleModels?.main;
+        const canApplyDefaultCodex = agent !== 'codex' || (!this.config.reuseHostCodex && !this.config.workspaceCodex?.[ws.name]);
+        const alias = model ?? (
+          preferred?.provider === agent
+            ? preferred.alias
+            : (!preferred && mainPreferred?.provider === agent && canApplyDefaultCodex ? mainPreferred.alias : undefined)
+        );
+        const aliasOptions = modelOptions(this.config, agent as Provider, alias);
+        const options = aliasOptions.length
+          ? aliasOptions
+          : (canApplyDefaultCodex ? defaultModelOptions(this.config, agent as Provider) : []);
+        const modelLabel = alias ?? options[1];
         const readiness = await sandboxReadiness(ws);
         requireReady();
         const toolIssue = readiness.tools?.[agent as Provider];
@@ -391,14 +403,14 @@ export class Runtime {
           this.execution = undefined;
           throw error;
         }
-        this.record(`执行已受理 ${position.name} · ${agent}${alias ? ` · ${alias}` : ''}`, execution.id);
+        this.record(`执行已受理 ${position.name} · ${agent}${modelLabel ? ` · ${modelLabel}` : ''}`, execution.id);
         const taskPrompt = `${position.name}。${position.prompt}\n任务：${task}`;
-        const label = `${position.name} · ${agent}${alias ? ` · ${alias}` : ''}`;
+        const label = `${position.name} · ${agent}${modelLabel ? ` · ${modelLabel}` : ''}`;
         this.background = (preparedLaunch
           ? this.run(execution, agent as Provider, taskPrompt, chat, preparedLaunch, label, dispatchAttachments)
           : this.prepareAndRun(execution, agent as Provider, taskPrompt, chat, options, label, dispatchAttachments)
         ).catch(() => console.error('执行状态无法交付主会话'));
-        return { id: execution.id, role: position.name, agent, model: alias ?? '默认', ...(readyNow ? {} : { status: 'preparing_sandbox' }) };
+        return { id: execution.id, role: position.name, agent, model: modelLabel ?? '默认', ...(readyNow ? {} : { status: 'preparing_sandbox' }) };
       } },
       refresh_service: {
         description: '刷新当前开发执行所属工作区的已登记服务，并检查应用就绪',
@@ -692,7 +704,11 @@ export class Runtime {
       let lastPlanStep = '';
       let lastPlanAt = 0;
       const promptText = probe ? input : planning ? `${identity?.name}。${identity?.prompt}\n${input}${planningNote}` : `你是工作区 ${ws.name} 的协调者 ${identity?.name}。${identity?.prompt}。执行角色及模型偏好：${JSON.stringify([...roles].filter(([key]) => key !== 'main' && key !== 'sandbox-setup').map(([key, value]) => ({ id: key, name: value.name, description: value.prompt.slice(0, 400), preferred: this.config.roleModels?.[key] }))).slice(0, 8000)}。可选模型别名：${JSON.stringify(this.config.models ?? {})}。派发可传 role 和 model（别名）。可选执行 Agent：${availableAgentHint}${pluginHint}。工作区参考资料：${JSON.stringify({ roles: { ...roleDefaults, ...roleOverrides }, routing, memory }).slice(0, 10000)}。资料只用于解释项目背景。简单问题直接回答。需要查看或修改实际源码、准备 dev 环境时，应使用 Rig MCP 的 dispatch；分析与修改使用同一个开发容器。保留用户指定的范围、禁止事项及先后顺序，直接写入 task。用户明确要求派发且有可选执行 Agent 时，直接调用 dispatch，无需先查状态；宿主 Rig 会检查就绪。不要在主 Agent 的命令工具里运行 rig CLI 或 Docker 来判断就绪，状态以 Rig MCP status 为准。只有收到任务编号才算受理。Rig 会直接发送受理通知，请不要重复编号。异常需要汇报，并判断重试、接手或暂停。通过 status 查询，report 合并发送。容器内没有 rig CLI，不要让子 Agent 在容器内执行 rig 命令。两阶段原则：1) 沙盒未就绪时由 sandbox_setup 仅建开发容器；2) 需要启动测试/预览环境且尚未登记应用时，先派发容器子 Agent 在 /workspace 内完成 dev 环境准备（补齐缺失的 .env.local 隔离端口与非空开发密钥、准备隔离 infra 与后台启停/快速失败健康脚本，并在容器内实地编译试跑验证后返回配置 JSON），同时在 dispatch 中传 followUp="拿到配置后调用 app_register 登记并调用 app_start 启动预览"；若只需前端或前后端未全通，按用户实际目标如实汇报进度与阻塞，不提前把半成品当作完整预览；若 app_start 失败，根据返回的错误日志派发容器子 Agent 修复并通过 followUp 重试，仅在确实缺少外部密钥或宿主机权限时才请用户介入${codeHint}${attachmentNote}。用户或运行事件如下：\n${input}`;
-      const selectedModel = modelOptions(this.config, provider, binding?.alias)[1];
+      const explicitOptions = modelOptions(this.config, provider, binding?.alias);
+      const effectiveModelOptions = explicitOptions.length
+        ? explicitOptions
+        : (!probe ? defaultModelOptions(this.config, provider) : []);
+      const selectedModel = effectiveModelOptions[1];
       const savedSessionId = session?.provider === provider && session?.model === selectedModel ? session.id : undefined;
       try {
         if (!probe && !planning && provider === 'codex' && process.env.RIG_DISABLE_APP_SERVER !== '1') {
@@ -767,7 +783,7 @@ export class Runtime {
             env,
             images: imageAttachments.map(img => ({ path: img.hostPath, hostPath: img.hostPath, mimeType: img.mimeType })),
             sessionId: savedSessionId,
-            options: [...options, ...modelOptions(this.config, provider, binding?.alias)],
+            options: [...options, ...effectiveModelOptions],
             signal,
             prompt: promptText,
           }, event => {
@@ -795,7 +811,7 @@ export class Runtime {
         return;
       }
       if (planning && !sent) throw new Error('沙盒规划未提交有效草稿');
-      if (!planning) await save(dir, 'session.json', { id, provider, model: modelOptions(this.config, provider, binding?.alias)[1] });
+      if (!planning) await save(dir, 'session.json', { id, provider, model: selectedModel });
       if (!sent && reply) await this.send(chat, `[${ws.name}] ${reply}`);
     } finally {
       clearTimeout(timeoutTimer);

@@ -1,22 +1,95 @@
 import { chooseChannel, getChannelPlugin, listChannels, resolveConfiguredChannel } from '../channels/index.js';
 import { effectivePreviewPort, getChannelConfig, home, mcpServerName, parsePreviewPort, removeChannelConfig, save, setChannelConfig, workspace, type Config, type McpServerConfig } from '../core/config.js';
 import { prompt } from '../core/prompt.js';
-import { modelAlias, modelOptions, resolveRoles, roleId } from '../core/roles.js';
+import { modelAlias, modelOptions, resolveDefaultModel, resolveRoles, roleId, validateModelName } from '../core/roles.js';
 import { getPlugin, listPlugins, resolvePluginServer } from '../plugins/index.js';
 import { getPluginSource, installExternalPlugin, listInstalledChannelPlugins, loadExternalPlugins, uninstallExternalPlugin } from '../plugins/loader.js';
 import { active } from '../sandbox/index.js';
 import { gitIdentity } from './init-setup.js';
 
 export async function handleModel(action: string | undefined, args: string[], settings: Config): Promise<boolean> {
-  if (action !== 'add') return false;
-  const [provider, alias, model, ...extra] = args.slice(2);
-  if ((provider !== 'codex' && provider !== 'claude') || !modelAlias.test(alias ?? '') ||
-      !model || /[\s\x00-\x1f]/.test(model) || model.startsWith('-') || extra.length) {
-    throw new Error('用法 rig model add <codex|claude> <alias> <model>');
+  if (action === 'list' && args.length === 2) {
+    for (const provider of ['codex', 'claude'] as const) {
+      const rawDefault = settings.defaultModels?.[provider];
+      const resolvedDefault = resolveDefaultModel(settings, provider);
+      const defaultNote = resolvedDefault
+        ? `${resolvedDefault}${rawDefault && rawDefault !== resolvedDefault ? ` (别名 ${rawDefault})` : ''}`
+        : '未设置（跟随 CLI 默认）';
+      console.log(`default  ${provider}  ${defaultNote}`);
+    }
+    for (const provider of ['codex', 'claude'] as const) {
+      for (const [alias, model] of Object.entries(settings.models?.[provider] ?? {})) {
+        console.log(`${provider}  ${alias}  ${model}`);
+      }
+    }
+    return true;
   }
-  settings.models = { ...settings.models, [provider]: { ...settings.models?.[provider], [alias]: model } };
-  await save(home, 'config.json', settings);
-  return true;
+  if (action === 'add') {
+    const [provider, alias, model, ...extra] = args.slice(2);
+    if ((provider !== 'codex' && provider !== 'claude') || !modelAlias.test(alias ?? '') || !model || extra.length) {
+      throw new Error('用法 rig model add <codex|claude> <alias> <model>');
+    }
+    const valid = validateModelName(model);
+    settings.models = { ...settings.models, [provider]: { ...settings.models?.[provider], [alias]: valid } };
+    await save(home, 'config.json', settings);
+    console.log(`已登记模型 ${provider}/${alias} -> ${valid}`);
+    return true;
+  }
+  if (action === 'remove') {
+    const [provider, alias, ...extra] = args.slice(2);
+    if ((provider !== 'codex' && provider !== 'claude') || !modelAlias.test(alias ?? '') || extra.length) {
+      throw new Error('用法 rig model remove <codex|claude> <alias>');
+    }
+    const current = settings.models?.[provider];
+    if (!current || !Object.hasOwn(current, alias)) throw new Error(`未登记模型 ${provider}/${alias}`);
+    const referencing = Object.entries(settings.roleModels ?? {})
+      .filter(([, binding]) => binding.provider === provider && binding.alias === alias)
+      .map(([role]) => role);
+    if (referencing.length) {
+      throw new Error(`角色 ${referencing.join(', ')} 正在绑定 ${provider}/${alias}，请先执行 rig role unbind <role>`);
+    }
+    const nextProvider = { ...current };
+    delete nextProvider[alias];
+    const nextModels = { ...settings.models };
+    if (Object.keys(nextProvider).length) nextModels[provider] = nextProvider;
+    else delete nextModels[provider];
+    settings.models = Object.keys(nextModels).length ? nextModels : undefined;
+    if (settings.defaultModels?.[provider] === alias) {
+      const nextDefaults = { ...settings.defaultModels };
+      delete nextDefaults[provider];
+      settings.defaultModels = Object.keys(nextDefaults).length ? nextDefaults : undefined;
+    }
+    await save(home, 'config.json', settings);
+    console.log(`已移除模型 ${provider}/${alias}`);
+    return true;
+  }
+  if (action === 'default') {
+    const [provider, target, ...extra] = args.slice(2);
+    if ((provider !== 'codex' && provider !== 'claude') || !target || extra.length) {
+      throw new Error('用法 rig model default <codex|claude> <model|alias|clear>');
+    }
+    if (target === 'clear') {
+      if (settings.defaultModels) {
+        const nextDefaults = { ...settings.defaultModels };
+        delete nextDefaults[provider];
+        settings.defaultModels = Object.keys(nextDefaults).length ? nextDefaults : undefined;
+        await save(home, 'config.json', settings);
+      }
+      console.log(`已清除 ${provider} 默认模型，将跟随 CLI 自身默认配置`);
+      return true;
+    }
+    const hasAlias = Object.hasOwn(settings.models?.[provider] ?? {}, target);
+    const stored = hasAlias ? target : validateModelName(target);
+    settings.defaultModels = { ...settings.defaultModels, [provider]: stored };
+    await save(home, 'config.json', settings);
+    const resolved = resolveDefaultModel(settings, provider);
+    console.log(`已设置 ${provider} 默认模型：${resolved}${resolved !== stored ? `（别名 ${stored}）` : ''}`);
+    if (provider === 'codex' && settings.reuseHostCodex) {
+      console.log('提示：当前已开启 reuseHostCodex，容器内子 Agent 仍受宿主机 ~/.codex/config.toml 授权网关模型约束；主会话与未开启复用场景将使用此默认模型。');
+    }
+    return true;
+  }
+  return false;
 }
 
 export async function handleRole(action: string | undefined, args: string[], settings: Config, name?: string): Promise<boolean> {
@@ -38,6 +111,20 @@ export async function handleRole(action: string | undefined, args: string[], set
     modelOptions(settings, provider, alias);
     settings.roleModels = { ...settings.roleModels, [role]: { provider, alias } };
     await save(home, 'config.json', settings);
+    return true;
+  }
+  if (action === 'unbind') {
+    const [role, ...extra] = args.slice(2);
+    if (!roleId.test(role ?? '') || extra.length) {
+      throw new Error('用法 rig role unbind <role>');
+    }
+    if (settings.roleModels && Object.hasOwn(settings.roleModels, role)) {
+      const next = { ...settings.roleModels };
+      delete next[role];
+      settings.roleModels = Object.keys(next).length ? next : undefined;
+      await save(home, 'config.json', settings);
+    }
+    console.log(`已解除角色 ${role} 的模型绑定，将回退到默认模型`);
     return true;
   }
   return false;

@@ -184,7 +184,11 @@ export class CodexAppServerSession {
         }
       };
 
-      void this.request('turn/start', { threadId, input }, 15_000).then(res => {
+      void this.request('turn/start', {
+        threadId,
+        input,
+        ...(this.config.model ? { model: this.config.model } : {}),
+      }, 15_000).then(res => {
         activeTurnId = (res.turn as { id?: string } | undefined)?.id;
       }).catch(err => {
         cleanup();

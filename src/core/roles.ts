@@ -37,9 +37,30 @@ export async function resolveRoles(root: string) {
   return result;
 }
 
+export function validateModelName(model: string): string {
+  const trimmed = model.trim();
+  if (!trimmed || trimmed.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error('请指定有效的模型名称（不能包含空白/控制字符或以 - 开头）');
+  }
+  return trimmed;
+}
+
 export function modelOptions(config: Config, provider: Provider, alias?: string): string[] {
   if (!alias) return [];
   const models = config.models?.[provider];
   if (!models || !Object.hasOwn(models, alias)) throw new Error(`未登记模型 ${provider}/${alias}`);
   return ['--model', models[alias]];
+}
+
+export function resolveDefaultModel(config: Config, provider: Provider): string | undefined {
+  const configured = config.defaultModels?.[provider];
+  if (!configured) return undefined;
+  const models = config.models?.[provider];
+  if (models && Object.hasOwn(models, configured)) return models[configured];
+  return validateModelName(configured);
+}
+
+export function defaultModelOptions(config: Config, provider: Provider): string[] {
+  const model = resolveDefaultModel(config, provider);
+  return model ? ['--model', model] : [];
 }
