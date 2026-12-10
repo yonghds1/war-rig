@@ -34,6 +34,14 @@ async function call(name, args) {
     if (!id) throw Error('Missing execution id');
     await call('report', {message:'只读任务已受理'});
   }
+  else if (input.endsWith('queue fixture')) {
+    const a = await call('dispatch', {agent:'codex', task:'first queued fixture'});
+    const b = await call('dispatch', {agent:'codex', task:'cancel queued fixture'});
+    const c = await call('dispatch', {agent:'codex', task:'last queued fixture'});
+    if (b.status !== 'queued' || c.status !== 'queued') throw Error('Expected queued status');
+    await call('stop', {taskId:b.id});
+    fs.writeFileSync(process.env.RIG_FIXTURE_RELEASE + '-ids', JSON.stringify([a.id,b.id,c.id]));
+  }
   else if (input.endsWith('start task')) await call('dispatch', {agent:'codex', task:'test task'});
   else if (input.endsWith('status now')) {
     await call('refresh_service', {service: 'backend'});
@@ -51,7 +59,7 @@ async function call(name, args) {
 const docker = `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
-if (args[0] === 'inspect' && args[2] === '{{json .Mounts}}') console.log(JSON.stringify([{ Source: require('node:path').join(require('node:path').dirname(process.env.RIG_FIXTURE_RELEASE), 'code'), Destination: '/workspace' }]));
+if (args[0] === 'inspect' && args[2] === '{{json .Mounts}}') console.log(JSON.stringify([{ Source: require('node:path').join(require('node:path').dirname(process.env.RIG_FIXTURE_RELEASE), 'code'), Destination: '/workspace' }, { Source: require('node:path').join(process.env.RIG_HOME, 'workspaces', args[3].slice(4), 'agent-home'), Destination: '/rig-agent' }]));
 else if (args[0] === 'inspect') console.log(args[2]?.includes('State.Running}}') && !args[2]?.includes('.Id') ? 'true' : 'fixture-id');
 else if (args[0] === 'exec' && args[1] === '-i') {
   const timer = setInterval(() => {
@@ -92,6 +100,20 @@ test('main session answers while child runs and reports completion to original c
       { chat: 'follow-up', text: '[demo] running' },
       { chat: 'origin', text: '[demo] refresh completed' },
     ]);
+    await rm(join(dir, 'release'));
+    await runtime.receive({ id: 'queue', chat: 'origin', text: 'queue fixture' });
+    const ids = JSON.parse(await readFile(join(dir, 'release-ids'), 'utf8'));
+    const readTask = async id => JSON.parse(await readFile(join(state, 'tasks', id + '.json'), 'utf8'));
+    for (let i = 0; i < 50 && (await readTask(ids[1])).status !== 'stopped'; i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal((await readTask(ids[1])).status, 'stopped');
+    assert.equal((await readTask(ids[2])).status, 'queued');
+    await writeFile(join(dir, 'release'), 'go');
+    await runtime.idle();
+    const [first, cancelled, last] = await Promise.all(ids.map(readTask));
+    assert.equal(cancelled.startedAt, undefined);
+    assert.equal(first.status, 'completed');
+    assert.equal(last.status, 'completed');
+    assert.ok(last.startedAt >= Date.parse(first.updatedAt));
     await runtime.close();
     const notices = [];
     messages.length = 0;

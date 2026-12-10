@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Provider } from '../agents/runtime.js';
 
-export const home = resolve(process.env.RIG_HOME ?? join(homedir(), '.rig'));
+export const home = resolve(process.env.RIG_HOME ?? join(homedir(), '.war-rig'));
 export type GitIdentity = { name: string; email: string };
 
 export type CodexConnection = { url: string; model: string; keyEnv: string };
@@ -28,11 +28,13 @@ export function codexConnection(url: string, model: string, keyEnv: string): Cod
 }
 
 export interface Config {
+  sourceAccess?: import('../runtime/source-access.js').SourceAccessPolicy;
   reuseHostCodex?: boolean;
   workspaceCodexNativeUserns?: Record<string, boolean>;
   workspaceCodexDockerBoundary?: Record<string, boolean>;
   workspaceCodex?: Record<string, CodexConnection>;
   git?: GitIdentity;
+  projectGit?: Record<string, Record<string, GitIdentity>>;
   workspaceGit?: Record<string, GitIdentity>;
   agents: Provider[];
   main?: Provider;
@@ -42,6 +44,8 @@ export interface Config {
   mainVerified?: Provider[];
   current?: string;
   progressMinutes?: number;
+  taskTimeoutMinutes?: number;
+  workspaceCodexProbeSeconds?: Record<string, number>;
   previewPort?: number;
   workspacePreviewPort?: Record<string, number>;
   mcpServers?: Record<string, McpServerConfig>;

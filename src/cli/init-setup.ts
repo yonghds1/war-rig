@@ -1,3 +1,4 @@
+import { resolveGitIdentity } from '../sandbox/git-identity.js';
 import { realpath, stat } from 'node:fs/promises';
 import { basename, relative, isAbsolute, sep } from 'node:path';
 import { chooseChannel } from '../channels/index.js';
@@ -28,21 +29,6 @@ export function gitIdentity(name: string | undefined, email: string | undefined)
   return { name: name.trim(), email: email.trim() };
 }
 
-async function detectHostGitIdentity(): Promise<{ name: string; email: string } | undefined> {
-  try {
-    const { execute } = await import('../sandbox/index.js');
-    const [nameRes, emailRes] = await Promise.all([
-      execute('git', ['config', '--get', 'user.name'], { timeout: 2000 }),
-      execute('git', ['config', '--get', 'user.email'], { timeout: 2000 }),
-    ]);
-    const name = nameRes.stdout.trim();
-    const email = emailRes.stdout.trim();
-    if (name && email && !/[\r\n<>]/.test(name) && !/[\r\n<>]/.test(email)) {
-      return { name, email };
-    }
-  } catch { /* ignore when git or host config is absent */ }
-}
-
 export async function setupOptional(settings: Config, skipChannel: boolean, ask = prompt) {
   const root = await realpath(process.cwd());
   const existing = Object.entries(settings.workspaces).find(([, path]) => path === root)?.[0];
@@ -59,14 +45,8 @@ export async function setupOptional(settings: Config, skipChannel: boolean, ask 
     await addWorkspace(settings, name, root, true);
   }
   console.log(`当前工作区 ${settings.current}（${root}）`);
-  if (!settings.git) {
-    const hostGit = await detectHostGitIdentity();
-    if (hostGit) {
-      await save(home, 'config.json', { ...settings, git: hostGit });
-      settings.git = hostGit;
-      console.log(`已默认复用宿主 Git 提交身份 ${hostGit.name} <${hostGit.email}>（可用 rig config git 调整）`);
-    }
-  }
+  const { source } = await resolveGitIdentity(settings, settings.current!);
+  console.log(`Git 提交身份 · ${source}`);
   if (settings.previewPort === undefined) {
     console.log('本机预览端口默认 8080（可用 rig workspace preview <port> 调整）');
   }

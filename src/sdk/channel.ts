@@ -42,6 +42,8 @@ export interface ChannelMessage {
   text: string;
   attachments?: IncomingAttachment[];
   sender?: string;
+  /** Set by the authenticated channel adapter, never inferred from message text. */
+  verifiedAudience?: { sender: string; kind: 'private' | 'group' };
   channelId?: string;
   // 绑定本条入站消息和当前连接的临时能力，不得序列化、持久化或传给 Agent。
   reply?: ReplyCapability;

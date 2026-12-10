@@ -147,7 +147,7 @@ rig channel setup wecom
 
 ### 主会话流式回复与 channel 插件
 
-`rig start` 的交互终端现在会实时镜像本地输入和企业微信等渠道来源的主会话回答，并标注渠道与工作区；渠道投递和终端展示互不阻塞。终端展示通过 `ReplyObserver` 接收 `delta / complete / abort` 事件，后续 TUI 可替换同一展示接口。企业微信对带回复关联信息的用户消息采用原生流式回复：同一条回答持续更新，结束后提交最终正文。未产生文本增量时仍会发送完整回答。执行子 Agent 的进度、任务完成通知、启动进度、主动消息和 outbox 补发仍使用普通通知，不共享用户回答的流。
+`rig start` 的交互终端现在会实时镜像本地输入和企业微信等渠道来源的主会话回答，并标注渠道与工作区；渠道投递和终端展示互不阻塞。终端展示通过 `ReplyObserver` 接收 `delta / complete / abort` 事件，全屏 TUI 复用同一展示接口。企业微信对带回复关联信息的用户消息采用原生流式回复：同一条回答持续更新，结束后提交最终正文。未产生文本增量时仍会发送完整回答。执行子 Agent 的进度、任务完成通知、启动进度、主动消息和 outbox 补发仍使用普通通知，不共享用户回答的流。
 
 Channel SDK 契约版本为 `CHANNEL_API_VERSION = 2`（导入入口：`@yonghds1/war-rig/sdk`）。这是破坏性更新：channel 入口必须显式声明 `apiVersion: 2`；缺省版本或旧版本将被拒绝。连接的 `send(chat, text, options)` 改为 `notify(chat, text, options)`，不提供旧接口别名。插件安装清单 `rig-plugin.json` 的版本仍为 `PLUGIN_API_VERSION = 1`，与入口导出的 channel 契约版本分别校验。
 
@@ -163,18 +163,42 @@ Channel SDK 契约版本为 `CHANNEL_API_VERSION = 2`（导入入口：`@yonghds
 
 ## 可选的 Git 提交身份
 
-`rig init` 后可随时设置提交身份。工作区设置优先于全局设置，两者均未设置时，子 Agent 使用仓库和容器已有的 Git 配置。
+沙盒准备和派发前自动同步 Git 默认身份。来源依次为 Rig 工作区配置、Rig 全局配置、宿主 Git 全局配置。仓库级 Git 配置优先。普通容器会话和子 Agent 共用这份默认身份。宿主身份变化后，下次准备沙盒或派发时会重新同步。旧版保存的 Rig 全局身份继续生效，可用 `rig git identity clear` 恢复继承宿主配置。`/status` 和 `rig workspace doctor` 可查看同步状态。
+未显式设置 Rig 工作区或全局身份时，Rig 也会在 `code/` 本身和其直属普通 Git 仓库的上下文中解析宿主全局 `includeIf`（包括 `gitdir` 和 `hasconfig:remote.*.url`），仅同步姓名和邮箱。仓库本地配置仍优先；不复制 SSH 或 HTTPS 凭证。`promote` 将显式的工作区身份复制为全局默认，已有不同的全局身份时需加 `--force`。
 
 ```bash
 rig git identity 'Your Name' 'you@example.com'
 rig git identity 'Work Name' 'you@company.example' lcp-dev
+rig git identity promote lcp-dev
 ```
 
 子 Agent 在各项目仓库中操作 Git。推送使用对应仓库的远程认证，提交姓名和邮箱仅用于生成提交记录。
 
 ## 在企微里准备沙盒
 
-运行 `rig start` 后可直接在终端向 Furiosa 输入消息。默认仅查看已运行的容器，不构建或启动沙盒；需要提前准备时使用 `rig start --prepare`，或发「启动沙盒」按提示操作。尚未启用配置时，可用 `rig workspace init` 生成草稿，审阅后执行 `rig workspace activate`。镜像记录已启用 Dockerfile 的指纹，并在准备阶段核对镜像 ID 和指纹；不一致时提示停止后重建，不自动替换在用容器。旧镜像没有指纹时仍可复用，重建后才可核验 Dockerfile。应用服务可按需启动。企微是可选渠道，连接后会收到启动进度。企微私聊消息和回复也会带来源标签显示在终端。终端依次显示检查配置、构建镜像（如需）、启动容器和验证执行 Agent。Docker 构建只显示步骤编号、状态和等待时间，不显示原始输出；未完成构建时 `docker ps` 不会出现新容器。准备中或验证失败时，Furiosa 仍可对话，但开发请求不受理、不排队；就绪后请重新提出。
+### 全屏终端界面
+
+在支持全屏的交互终端中运行 `rig start --tui`。不加 `--tui` 保留原来的逐行 Console；使用管道时显式 `--tui` 会报错。全屏模式中，本地和企微消息共享同一条显示时间线，后台任务和沙盒进度以可折叠卡片展示；较窄的窗口自动隐藏状态侧栏。
+
+| 快捷键 | 操作 |
+| --- | --- |
+| `Enter` / `Ctrl+Enter` / `Ctrl+J` | 发送 / 插入换行（需终端支持） / 兼容换行；终端粘贴只进入草稿 |
+| `PgUp` / `PgDn` | 滚动对话；也可在对话区用滚轮、拖动滑块或点击轨道翻页 |
+| `Ctrl+L` | 回到最新并恢复跟随 |
+| `Ctrl+K` / `Esc` | 打开命令面板 / 关闭面板 |
+| `F2` | 展开或折叠最近活动 |
+| `Ctrl+Shift+V` | 粘贴文本，不自动发送 |
+| `Ctrl+V` / `Ctrl+P` | 附加剪贴板图片 |
+| `Ctrl+Q` | 退出全屏 Rig，恢复终端 |
+
+对话超过一屏时才显示滚动条。向上阅读会暂停跟随，到底后恢复。若需要终端原生拖选，可在 `Ctrl+K` 中选择「关闭鼠标操作」；部分终端也支持按住 `Shift` 拖选。
+
+在对话正文拖选后按 `Ctrl+Shift+C` 复制；如果终端拦截该快捷键，可用 `Ctrl+C`、`Ctrl+Y` 或命令面板复制选区，`Esc` 清除选区。`Ctrl+K` 提供「复制最近回复」「查找并复制旧回复」，完整回复保留 Markdown 和原始换行。系统剪贴板不可用时尝试终端 OSC 52；若提示已发送请求，请粘贴确认，终端可能禁用该能力。
+
+
+运行 `rig start` 后可直接在终端向 Furiosa 输入消息。逐行模式和 `--tui` 都会在启动时自动准备沙盒，无需手动发送启动指令。尚未启用配置时，可用 `rig workspace init` 生成草稿，审阅后执行 `rig workspace activate`。镜像记录已启用 Dockerfile 的指纹，并在准备阶段核对镜像 ID 和指纹；不一致时提示停止后重建，不自动替换在用容器。旧镜像没有指纹时仍可复用，重建后才可核验 Dockerfile。应用服务可按需启动。企微是可选渠道，连接后会收到启动进度。企微私聊消息和回复也会带来源标签显示在终端。终端依次显示检查配置、构建镜像（如需）、启动容器和验证执行 Agent。Docker 构建只显示步骤编号、状态和等待时间，不显示原始输出；未完成构建时 `docker ps` 不会出现新容器。准备中或验证失败时，Furiosa 仍可对话，但开发请求不受理、不排队；就绪后请重新提出。
+
+沙盒允许派发后，Rig 在同一工作区按受理顺序串行执行。不同工作区的容器已就绪且源码目录不重叠时可并行；同一运行时最多九个未结束的执行或等待任务。排队不计入执行时限；`status` 可查看当前会话的任务，`stop` 可指定 `taskId` 取消，TUI 可从任务列表选择并确认停止。队列不跨 Rig 重启恢复。
 
 输入 `Ctrl+C` 退出 Rig。使用 `rig logs` 查看最近一次运行，`rig logs --follow` 跟踪更新，或用 `rig logs --task <id>` 查某个执行。日志默认保存运行事件，省略对话正文。
 
@@ -186,7 +210,7 @@ rig git identity 'Work Name' 'you@company.example' lcp-dev
 
 Furiosa（`main`）负责对话、调度与多步接力编排；内部 `sandbox-setup` 仅在缺少 `Dockerfile` 时按需执行一次性只读沙盒扫描。执行职位包括 `developer`（开发工程师）、`tester`（测试工程师）、`troubleshooter`（故障排查工程师）和 `reviewer`（代码审查员）。
 
-`~/.rig/roles/<角色标识>.md` 可自定义角色。执行角色还可以在工作区 `.rig/roles/` 中覆盖或新增，优先级为工作区、全局、内置。Markdown 首行 `# 显示名` 可以设置显示名称，后续内容是角色说明。Furiosa 的定义从宿主配置目录读取。
+`~/.war-rig/roles/<角色标识>.md` 可自定义角色。执行角色还可以在工作区 `.rig/roles/` 中覆盖或新增，优先级为工作区、全局、内置。Markdown 首行 `# 显示名` 可以设置显示名称，后续内容是角色说明。Furiosa 的定义从宿主配置目录读取。
 
 ```bash
 mkdir -p .rig/roles
@@ -219,3 +243,143 @@ rig model list
 例如 `503 auth_unavailable` 加 `Retry-After: 42` 应保留建议等待时间和脱敏诊断；HTML 错误页不能原样传出。`test/codex-relay.test.mjs` 验证状态码、退避头、追踪头、脱敏、超限回退及不重试。
 
 开发执行失败并成功保存用户通知后，Rig 唤醒主 Agent 核查已落盘改动、实际进程和健康状态，再判断等待、修复或重新派发；不要求存在 `followUp`。原 `followUp` 仅作为未完成的背景，不直接执行成功后动作。停止任务及 Rig 关闭期间不触发这条恢复接力；恢复再次失败时应汇报阻断，不能无限重派。该机制不保证模型上游恢复，也不自动撤销项目改动。
+
+### 恢复本地会话
+
+- `rig resume [会话编号] [--tui]`：从当前工作区的本地会话列表选择，或直接按编号打开。列表不包含企微会话。
+- `rig new [--tui]`：开始独立会话，不覆盖旧会话。会话在取得 Agent 线程绑定后进入列表。
+- 打开时通过 Codex 原生 `thread/turns/list` 接口分页读取最近最多 100 轮用户消息和助手回复（不在 Rig 中另存聊天记录），并读取 Rig 子任务结果，不重新执行任务或发送企微消息。旧的非终态任务显示「状态未确认」。TUI 可用 `/resume` 搜索并切换本地会话，活动任务期间不可切换。暂不提供子任务续跑。
+
+### GitLab HTTP 凭证持久化
+
+在交互终端录入一次（URL 必须与 Git 远端一致，不含用户名或 Token）：
+
+```sh
+rig git credential configure --workspace my-workspace http://gitlab.example/group/repo.git
+rig git credential status --workspace my-workspace
+```
+
+多工作区复用时，用 `configure --global <project-url>` 保存一次，再对每个获授权的工作区运行 `inherit --workspace <name> <project-url>`。同项目的工作区凭证优先；重复 configure 即轮换。`remove` 删除凭证文件；取消继承请先停止沙盒，再运行 `uninherit --workspace <name> <project-url>` 并重建。已有容器首次接入或挂载集合变化时也需要重建。
+
+凭证以受权限保护的明文文件保存在 `RIG_HOME/git-credentials`，请保留该目录并限制备份访问。宿主 `code_clone` 和沙盒 Git 共用这份配置；任意宿主 Shell 不自动接入。被授权的沙盒进程可读取已挂载的凭证，HTTP 本身不加密，仅对可信沙盒、可信内网或加密隧道使用。Token 已泄露时应在 GitLab 侧撤销。
+
+## Interactive sandbox shell
+
+`rig workspace shell [name]` opens an independent interactive shell in the running development container, starting at `/workspace`. It does not require a working Codex/Claude authentication and does not start application services. The container's configured non-root user, HOME and authorized Git credential mounts are retained. Shell input/output is not sent to an Agent or written to Rig conversation logs.
+
+```bash
+rig workspace shell workspaceoffline2
+rig workspace shell workspaceoffline2 --start
+rig workspace shell workspaceoffline2 --shell /bin/sh
+```
+
+Without `--start`, a stopped/missing container produces an actionable error. `--start` uses the existing preparation flow; it never automatically removes/recreates an existing mismatched container. Both stdin and stdout must be TTYs. `exit` returns to the caller; the shell exit code is preserved.
+
+In `rig start --tui`, click the top **沙盒终端** tab or press **Ctrl+T** from chat. **Ctrl+]** returns to chat without terminating the shell; chat draft is retained. While the terminal is focused, Ctrl+C/Ctrl+K/Ctrl+Q belong to the shell, not Rig. Paste is text, never a chat submission. Shift+PgUp/PgDn browses terminal scrollback. Return to chat and use Ctrl+K → **关闭沙盒终端会话** to close it. An exited session can be reopened with Enter. Each workspace has its own terminal, bound to the original container ID; rebuilding a container does not silently reconnect or replay commands.
+
+The embedded view uses optional `node-pty`; if unavailable, ordinary chat and native `workspace shell` remain available. Mouse reporting inside terminal applications is not supported in this first version. Rig shutdown closes its embedded sessions; explicitly detached processes are not covered by session cleanup.
+
+## Stop a local TUI reply and retrieve input
+
+In the chat page, **Esc** or **Ctrl+C without a selection** requests cancellation of the current local main-Agent turn. Esc first closes an open command palette or clears a selection; Ctrl+C copies an existing selection. Cancellation targets the current workspace and local conversation, not channel replies or already accepted background development tasks. In the sandbox terminal tab, Ctrl+C still belongs to the Shell.
+
+The UI distinguishes "正在停止" from confirmed cancellation. Codex waits for a provider terminal event; if acknowledgement times out, Rig isolates the connection and reports "停止未确认" rather than claiming success. Partial reply text remains visible. Commands and tool side effects that already ran are not rolled back.
+
+Use **Ctrl+K → 取回最近消息并编辑** to restore the most recent local input and its attachments to an empty draft. An active/queued target is cancelled first. Existing draft/attachments are never overwritten, and restored input is never automatically sent. Original messages and model context remain; this is retrieve-to-edit, not message recall or conversation rollback. Input history is in-memory and bounded to 30 entries and 30 MiB of binary attachments; entries beyond the attachment budget cannot be completely retrieved. Up/Down retains multiline caret movement.
+
+### Resume command feedback and legacy bindings
+
+Both Console and TUI recognize `/resume [session-id]` locally; it is never sent to the model. TUI `/resume` opens a picker. Console `/resume` lists IDs; enter `/resume <session-id>` to select. Selecting the current session reports that it is already active rather than silently doing nothing. History loading, active work, drafts/attachments and unknown IDs produce explicit feedback.
+
+Picker labels distinguish **Codex: supports history display** from **Claude: context continuation only, no history display**. Repeated `rig start` uses the `local` slot; use `rig new` for separate sessions. Resume is not a complete chat-history browser.
+
+An old `session.json` appears as `legacy` only if its provider/thread is not already represented by a local binding. It is labeled as a shared legacy binding that may contain channel context. Explicitly selecting it copies the binding into a new local UUID file; the original file and existing local bindings are not overwritten. Malformed or unsupported bindings are omitted; ordinary filesystem permission errors are reported. No migration occurs just by listing sessions.
+
+## Preview mode observation
+
+Application registration accepts optional `status`, an argv array executed read-only inside the running development container (same validated application cwd). For example: `"status":["bash","/workspace/dev-tools/app/runtime.sh","status","--json"]`. The command must complete within four seconds and output only a JSON object (maximum 64 KiB):
+
+```json
+{"version":1,"mode":"dev","state":"running","healthy":true}
+```
+
+`mode`: `dev`, `preview`, or null. `state`: `running`, `stopped`, `switching`, `failed`, or `unknown`. `healthy`: boolean or null. During a switch, optional `targetMode` is `dev` or `preview`. Report observed processes and the last successful mode, not merely the desired mode. A failed query never implies dev.
+
+The TUI sidebar displays preview mode and application state independently. It refreshes at startup, workspace switches, completed application operations/tasks, and every 15 seconds; concurrent queries for a workspace are merged. Failed queries retain the last observed mode marked as previous, with state unconfirmed. Legacy registrations without `status` display "未接入状态查询". `/status` and `rig workspace status` use the same query and formatter. No framework-specific command or mode-file path is hardcoded in Rig; old applications require their project script and registration to be updated before modes can be observed.
+
+### 预览模式记录（只读展示）
+
+Rig 优先读取源码根目录 `.rig/preview-mode.json`（容器内 `/workspace/.rig/preview-mode.json`），不要求项目配置 `app.status`：
+
+```json
+{"version":1,"mode":"dev","updatedAt":"2026-12-09T12:00:00Z"}
+```
+
+该文件表示**最后成功启用的模式**，不是进程存活或健康证明。由项目启动/切换入口在健康检查通过后通过临时文件和 rename 原子提交；Agent 负责接入和使用入口，不在操作完成后手工伪造状态。首次无记录启动默认 dev，之后沿用已选模式；失败不得提交目标模式，停止保留记录。文件应加入本地忽略规则。Rig 不写入该文件；旧项目无记录显示“未确认”，需 Agent 核查并接入入口后自然生成。已有 `app.status` 继续用于可选的实时健康查询，模式与健康分开显示。
+
+### 子任务追踪
+
+TUI 在输入框上方显示当前工作区子任务的阶段、运行耗时和最近事件时间。对话中的任务卡片展示角色、提供方、任务编号及最近活动，点击标题或按 F2 展开；Ctrl+K 命令面板也提供“查看当前子任务详情”和“停止当前子任务（不停止主对话）”。停止操作需确认，且绑定任务编号，不能误停后来替换的任务。Esc 仍只停止当前主对话回合。
+
+“最近活动”表示最后观察到的事件，不保证该命令仍在运行。心跳不再重复将旧命令描述为当前执行。执行器结束不等于任务已验收；重启后的历史非终态仍显示未确认，不自动重跑。
+
+有子任务时，输入框上方自动展示最多三行任务。光标在输入第一行时按 ↑ 进入任务区，↑↓ 选择，Enter/→ 查看详情；选中最后一项按 ↓ 返回输入框。详情中 ↑↓ 或 PgUp/PgDn 滚动，Esc/← 返回内嵌任务区，再按 Esc 返回输入框。任务区输入文字或粘贴会回到草稿；查看不停止任务、不改变已有草稿。F3 不再绑定。详情包含任务要求、最近活动、最近最多 12,000 字符执行输出和最终结果；并非完整原生终端，也不包含隐藏推理。列表限本次 Rig 运行中已观察到的任务，不自动续接旧进程。
+
+子任务详情右侧在内容超出页面时显示滚动条：支持鼠标滚轮、点击轨道翻页和拖动滑块定位；键盘保留 ↑↓、PgUp/PgDn，并支持 Home/End 到顶部/底部。窗口缩放后自动收敛滚动位置，Esc 返回原任务区。
+
+### 子任务执行总时限
+
+`rig config task-timeout 120` 将后续新任务的总时限设为 120 分钟（范围 1–1440 分钟；默认不限制 Rig 总时长，设为 `0` 或 `clear` 恢复不限制；修改配置后重启 Rig）。派发回执明确显示时限，执行开始后计时，详情显示截止时间。剩余 20% 时间或最多 5 分钟时提醒一次，不因持续输出自动续时。
+
+到期独立标记 `timed_out`，用户/宿主取消标记 `cancelled`，不再统一显示 `Agent aborted`。超时不自动重派或执行成功接力，已收到的结果与后端会话 ID 尽力保留在任务记录中；仅保存会话 ID 不代表恢复已验证，本版不提供自动续跑。命令级超时由执行 Agent 与其工具管理，本次没有增设无活动强制中断或费用预算。
+
+默认不限制时不创建任务总时限计时器，仅保留活动提示、人工停止及后端/工具本身的限制；并不代表自动重试或保证永不失败。已显式配置的时限保持有效，可用 `rig config task-timeout clear` 清除。正在运行的进程和任务不热更新时限。
+
+### 对话宽度和侧栏
+
+对话正文随终端及左侧可用区域重新折行，不再限制为 104 列。右侧信息栏默认 28 列，鼠标按住对话区与侧栏之间的竖分隔线左右拖动即可调整（22–60 列，并保留至少 48 列对话空间）。宽度选择在本次 TUI 会话内保留，终端小于原有侧栏显示阈值时自动隐藏；放大后恢复。关闭鼠标操作时不能拖动，可通过命令面板隐藏侧栏。
+
+### Codex 原生模型切换（第一版）
+
+主 Agent 为 Codex 时，TUI 输入 `/model`（或 Ctrl+K → 切换模型）从当前宿主 Codex 的原生 `model/list` 选择；Console 使用 `/model <原生模型ID>`，`/model default` 表示下轮不发送模型覆盖参数。选择不写 Rig 或 Codex 配置文件，只作用于当前进程、工作区及本地主会话，底栏标为“下轮请求”，不是模型可用性确认。主回合运行时不能切换，子任务继续运行不受影响。切换后原线程续接失败会报错，不静默新建线程。Codex 默认模型的具体选择及线程模型持久化由后端决定，本版不承诺重启后保留面板选择。
+
+子任务可由主 Agent 在 `dispatch` 中传 `modelId` 指定所选 Agent（Codex / Claude Code）的原生模型，无需登记别名；与旧 `model` 别名参数互斥。默认路径保留已有配置兼容，未配置时跟随容器 Codex 自身设置；主会话切换不自动传递给子任务。宿主模型列表不证明容器可用，容器网关固定模型等授权限制继续生效。已有 Rig 角色/默认模型配置仍兼容；当前会话主动选择优先于它们。不替换运行中的子任务、不自动跨提供方迁移。
+
+
+### Claude Code 原生模型切换
+
+`/model` 按当前主 Agent 提供方路由。Claude Code 使用 `/model <原生别名或完整模型名>`（例如 `/model sonnet`），通过原生 `--model` 参数在下轮生效；`/model default` 不发送模型覆盖参数，交回 CLI 默认策略（含后端自身会话策略）。Console 裸 `/model` 显示用法；TUI 则打开 Agent / 模型弹框，不维护或假造 Claude 可用模型列表。名称由 Claude 验证，选择不写配置，仅作用于当前进程、工作区及本地主会话。切换使用原生 `--resume` 续接原会话，失败如实报错，不静默新建会话。底栏先显示“下轮请求”，后按初始化事件报告的模型更新；不代表已验证上游实际路由。主回合执行中禁止切换；主会话选择不自动传递给子任务。
+
+### 子任务模型显示
+
+子任务列表、详情和主会话底栏统一以 `codex 模型名` / `Claude Code 模型名` 显示 Agent 产品名称与模型。子任务优先展示原生事件报告的模型，并随任务记录保存；只知道请求模型时标注 `（请求，未报告）`，没有报告也没有显式请求时显示 `未报告`。详情另列请求模型（未指定则为 `CLI 默认`）。Claude 从初始化事件读取，Codex CLI 仅在原生 `thread.started` 提供模型字段时读取；不根据默认配置猜测实际模型，也不额外发起模型调用。后端报告不等于验证网关实际路由的底层模型。旧任务没有记录的模型不会追溯补造。
+
+### TUI Agent / 模型选择弹框
+
+TUI 输入 `/model` 打开分步弹框：选择 Agent → 模型 → 最终确认。↑↓ 选择、Enter 进入/确认，Esc 返回上一级，顶层 Esc 关闭；也可选择“取消，不做更改”。取消不会修改 Agent、模型或会话。Claude Code 提供 CLI 默认和弹框内输入原生模型名称；Codex 从原生列表选择。不维护 Claude 模型清单。未通过宿主 `rig init` 验证的 Agent 标注为未验证，不能直接切换。
+
+同 Agent 切模型沿用原会话；跨 Agent 最终确认后进入新的独立原生会话，不复制聊天记录、不迁移上下文，原会话绑定保留，可用 `/resume` 返回。切回另一 Agent 同样创建独立会话，而不是隐式恢复。聊天区域保留的旧内容只是历史展示，不表示新 Agent 能访问；切换通知会明确标注边界。仅影响当前工作区的本地主对话，不修改全局默认或渠道 Agent。跨 Agent 需要等待任务及操作结束，并清空草稿/附件；主回合执行中不能确认模型切换。Console 的 `/model <名称|default>` 行为保留。
+
+`/model` 最终确认后立即记住当前工作区的本地主对话 Agent、请求模型和会话编号，普通 `rig start` 会读取；不影响渠道或子任务。显式恢复会话以其绑定为准。CLI 默认表示不传模型覆盖；弹框的“恢复 Rig 默认”或 `/model reset` 则清除本地覆盖。取消不保存，后端报告的模型不会改写偏好。
+
+### 主 Agent 的架构协调职责
+
+主 Agent 可在用户授权内确定模块边界、接口契约、实施顺序和验收标准，并将这些决定交给子 Agent 落实。修改、构建、测试以及容器内实时排查仍由子 Agent 执行。涉及扩大授权、破坏性迁移或改变公开契约时，不自行扩大范围。
+
+本地普通回合会收到已登记项目的宿主源码路径。`<工作区>/code` 与子 Agent 的 `/workspace` 是同一份文件；主 Agent 通过宿主路径读取，不访问容器内部未挂载的文件。本地 Claude 开放 `Read/Glob/Grep`，不开放 Bash、Write 或 Edit；Codex 保持原有只读配置。其他目录能否读取取决于进程权限和执行器策略。远程 Claude 不新增文件工具；远程 Codex 沿用原配置，角色提示不构成文件系统隔离。部署时不要用可读敏感凭证的身份作为不受信任渠道的读取边界。
+
+可选 `sourceAccess` 为两个主 Agent 后端提供同一个 `read_source` 入口。例如：
+
+```json
+{
+  "sourceAccess": {
+    "localOperator": "owner",
+    "bindings": [{ "channelId": "wecom", "sender": "<已绑定的企微用户>", "operator": "owner" }],
+    "grants": [{ "operator": "owner", "workspace": "demo", "roots": ["/srv/demo/code"] }]
+  }
+}
+```
+
+此工具只读已知绝对路径的 UTF-8 文件（64 KiB 上限，依赖 Linux `/proc`）。只授权不含私密资料的目录。启用后，普通 Claude 回合不再开放原生文件工具；Codex 使用 CLI 路径，但仍保留执行器自身的只读权限。`sourceAccess` 只约束 `read_source`，不是 Codex 宿主文件系统隔离。未配置时沿用旧行为；任务归属不变。
+
+容器内 Codex 模型响应较慢时，可在 Rig 配置中设置 `"workspaceCodexProbeSeconds": { "workspaceoffline2": 120 }`（默认 60 秒，限制在 10–300 秒）。它只调整模型探测预算，不调整任务执行总时限。非工具核验中，如果 Codex 探测超时且同一容器、同一可识别配置在 15 分钟内实际验证成功过，可以暂时沿用成功记录；认证失败不会沿用，超时也不会刷新成功时间。旧记录没有成功时间时不能用于此降级。

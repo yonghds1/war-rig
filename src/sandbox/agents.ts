@@ -1,3 +1,6 @@
+import { modelProbeFailure, probeBudgetSeconds, recentProbe } from './probe-policy.js';
+import { syncGitIdentity } from './git-identity.js';
+import { credentialMounts } from '../core/git-credential.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
@@ -17,7 +20,7 @@ import {
   nativePolicy,
   runningId,
 } from './docker.js';
-import { active, assertUnprotected, codeRoot, container, execute, inspectCodeDir, readDraft, stateDir, validateProtectedPaths } from './spec.js';
+import { active, agentHomeDir, assertUnprotected, codeRoot, container, execute, inspectCodeDir, readDraft, stateDir, validateProtectedPaths } from './spec.js';
 import type { Progress, Readiness, Verification, Workspace } from './types.js';
 
 function workspaceCodex(ws: Workspace, settings: Config) {
@@ -27,7 +30,7 @@ function workspaceCodex(ws: Workspace, settings: Config) {
 
 // Check the actual Docker object, then execute by its immutable ID, not by name.
 async function dockerBoundary(ws: Workspace) {
-  const refusal = () => new AgentConfigError('Codex 外层隔离检查未通过：需要非 root、默认 seccomp、bridge、无特权且只挂载 code/ 与 Agent 状态的 Rig 容器');
+  const refusal = () => new AgentConfigError('Codex 外层隔离检查未通过：需要非 root、默认 seccomp、bridge、无特权且只挂载 code/、Agent 状态与受控 Git 凭证的 Rig 容器');
   try {
     const { stdout } = await execute('docker', ['container', 'inspect', container(ws)], { timeout: 5000 });
     const [info] = JSON.parse(stdout);
@@ -47,16 +50,27 @@ async function dockerBoundary(ws: Workspace) {
         h.CapDrop?.length !== 1 || h.CapDrop[0] !== 'ALL' ||
         h.SecurityOpt?.length !== 1 || h.SecurityOpt[0] !== 'no-new-privileges' ||
         ![h.CapAdd, h.Devices, h.DeviceRequests, h.DeviceCgroupRules, h.VolumesFrom].every(absent)) throw refusal();
-    const expected = new Map([['/workspace', await codeRoot(ws)], ['/rig-agent', join(stateDir(ws), 'agent-home')]]);
+    const gitMounts = await credentialMounts(ws.name);
+    const expected = new Map([
+      ['/workspace', { source: await codeRoot(ws), rw: true }],
+      ['/rig-agent', { source: agentHomeDir(ws), rw: true }],
+      ...gitMounts.map(m => [m.target, { source: m.source, rw: false }] as const),
+    ]);
     if (!Array.isArray(info.Mounts) || info.Mounts.length !== expected.size) throw refusal();
     for (const m of info.Mounts) {
-      if (m.Type !== 'bind' || m.RW !== true || m.Source !== expected.get(m.Destination) || m.Propagation !== 'rprivate') throw refusal();
+      const match = expected.get(m.Destination);
+      if (!match || m.Type !== 'bind' || m.RW !== match.rw || m.Source !== match.source || m.Propagation !== 'rprivate') throw refusal();
       expected.delete(m.Destination);
     }
     const { stdout: processState } = await execute('docker', ['exec', info.Id, 'sh', '-c',
       'test ! -e /var/run/docker.sock && test ! -e /run/docker.sock && cat /proc/self/status /proc/self/mountinfo'], { timeout: 5000 });
     if (!/^Seccomp:\s+2$/m.test(processState) || !/^NoNewPrivs:\s+1$/m.test(processState) || !/^CapEff:\s+0+$/m.test(processState) ||
-        processState.split('\n').some(line => /^\d+ \d+ /.test(line) && /^\/(?:workspace|rig-agent)\//.test(line.split(' ')[4]))) throw refusal();
+        processState.split('\n').some(line => {
+          if (!/^\d+ \d+ /.test(line)) return false;
+          const mount = line.split(' ')[4];
+          return mount.startsWith('/workspace/') || mount.startsWith('/rig-agent/') ||
+            gitMounts.some(m => mount.startsWith(`${m.target}/`));
+        })) throw refusal();
     return info.Id as string;
   } catch { throw refusal(); }
 }
@@ -80,6 +94,7 @@ async function resolveAgent(ws: Workspace, provider: Provider, options: string[]
 
 export async function agentLaunch(ws: Workspace, provider: Provider, options: string[] = [], startRelay = false) {
   const { settings, profile, inherited, profileId, external, native, target } = await resolveAgent(ws, provider, options);
+  if (startRelay) await syncGitIdentity(ws, settings);
   const relay = inherited && startRelay ? await startCodexRelay(inherited) : undefined;
   const activeSpec = startRelay ? await active(ws).catch(() => undefined) : undefined;
   if (startRelay) await loadExternalPlugins();
@@ -115,7 +130,7 @@ export async function agentLaunch(ws: Workspace, provider: Provider, options: st
         ];
       }
     } else {
-      const agentHome = join(stateDir(ws), 'agent-home');
+      const agentHome = agentHomeDir(ws);
       await mkdir(agentHome, { recursive: true, mode: 0o700 });
       const filename = `.rig-mcp-${randomUUID().slice(0, 8)}.json`;
       mcpConfigFile = join(agentHome, filename);
@@ -132,14 +147,9 @@ export async function agentLaunch(ws: Workspace, provider: Provider, options: st
   if (external) options = [...options, '--dangerously-bypass-approvals-and-sandbox'];
   const codexHomeName = provider === 'codex' ? `codex-exec-${randomUUID().slice(0, 8)}` : undefined;
   if (codexHomeName) {
-    await mkdir(join(stateDir(ws), 'agent-home', codexHomeName), { recursive: true, mode: 0o700 });
+    await mkdir(join(agentHomeDir(ws), codexHomeName), { recursive: true, mode: 0o700 });
   }
   const codexHome = codexHomeName ? ['-e', `CODEX_HOME=/rig-agent/${codexHomeName}`] : [];
-  const identity = settings.workspaceGit?.[ws.name] ?? settings.git;
-  const git = identity ? [
-    '-e', `GIT_AUTHOR_NAME=${identity.name}`, '-e', `GIT_AUTHOR_EMAIL=${identity.email}`,
-    '-e', `GIT_COMMITTER_NAME=${identity.name}`, '-e', `GIT_COMMITTER_EMAIL=${identity.email}`,
-  ] : [];
   const usesHostGateway = Boolean(relay || mcpRelay);
   const noProxy = usesHostGateway ? ['-e', 'NO_PROXY', '-e', 'no_proxy'] : [];
   // Preserve the container's existing bypass list before adding the relay host.
@@ -155,7 +165,7 @@ export async function agentLaunch(ws: Workspace, provider: Provider, options: st
       relay?.close(),
       mcpRelay?.close(),
       mcpConfigFile ? unlink(mcpConfigFile) : Promise.resolve(),
-      codexHomeName ? rm(join(stateDir(ws), 'agent-home', codexHomeName), { recursive: true, force: true }) : Promise.resolve(),
+      codexHomeName ? rm(join(agentHomeDir(ws), codexHomeName), { recursive: true, force: true }) : Promise.resolve(),
     ]);
   };
   if (usesHostGateway && env) {
@@ -170,7 +180,7 @@ export async function agentLaunch(ws: Workspace, provider: Provider, options: st
     }
   }
   return {
-    launcher: ['docker', 'exec', '-i', ...keys.flatMap(key => (relay && key === relayKey) || (mcpRelay && key === mcpRelayKey) || process.env[key] ? ['-e', key] : []), ...noProxy, ...codexHome, ...git, target],
+    launcher: ['docker', 'exec', '-i', ...keys.flatMap(key => (relay && key === relayKey) || (mcpRelay && key === mcpRelayKey) || process.env[key] ? ['-e', key] : []), ...noProxy, ...codexHome, target],
     options,
     profileId,
     env,
@@ -195,15 +205,22 @@ export async function sandboxReadiness(ws: Workspace): Promise<Readiness> {
     }
   }
   const verification = await read<Verification | null>(join(stateDir(ws), 'agents.json'), null);
-  if (!verification || verification.id !== current.id) return { state: 'unverified', agents: [] };
+  if (!verification || verification.id !== current.id) return { state: 'unverified', agents: [], diagnostic: '当前容器没有匹配的 Agent 核验记录' };
   let modelAgents = verification.agents;
+  let diagnostic: string | undefined;
   if (modelAgents.includes('codex')) {
     const launch = await resolveAgent(ws, 'codex').catch(() => undefined);
-    if (!launch || launch.profileId !== verification.codexProfileId) modelAgents = modelAgents.filter(agent => agent !== 'codex');
+    if (verification.codexDegraded && !recentProbe(verification.codexVerifiedAt)) {
+      modelAgents = modelAgents.filter(agent => agent !== 'codex');
+      diagnostic = 'Codex 超时降级期限已过，需要重新核验';
+    } else if (!launch || launch.profileId !== verification.codexProfileId) {
+      modelAgents = modelAgents.filter(agent => agent !== 'codex');
+      diagnostic = launch ? 'Codex 执行配置与上次核验不一致，请运行 rig workspace doctor 重新核验' : '当前 Codex 执行配置未通过检查，请运行 workspace doctor 查看原因';
+    } else if (verification.codexDegraded) diagnostic = 'Codex 最近探测超时，暂沿用同配置的近期成功记录';
   }
   const tools = Object.fromEntries(modelAgents.flatMap(agent => verification.tools?.[agent] === undefined ? [] : [[agent, verification.tools[agent]]]));
   const agents = modelAgents.filter(agent => typeof verification.tools?.[agent] !== 'string');
-  return { state: agents.length ? 'ready' : 'unverified', agents, modelAgents, tools };
+  return { state: agents.length ? 'ready' : 'unverified', agents, modelAgents, tools, ...(diagnostic ? { diagnostic } : {}) };
 }
 
 export async function verifiedAgents(ws: Workspace): Promise<Provider[]> {
@@ -216,6 +233,8 @@ export type WorkspaceStage =
   | 'draft_pending_activate'
   | 'docker_unavailable'
   | 'sandbox_not_running'
+  | 'sandbox_unverified'
+  | 'sandbox_environment_stale'
   | 'ready';
 
 export interface WorkspaceProgress {
@@ -242,6 +261,10 @@ export async function workspaceProgress(ws: Workspace): Promise<WorkspaceProgres
     ? 'need_code'
     : readiness.state === 'ready'
     ? 'ready'
+    : readiness.state === 'unverified'
+    ? 'sandbox_unverified'
+    : readiness.state === 'environment_stale'
+    ? 'sandbox_environment_stale'
     : hasActiveSandbox
     ? 'sandbox_not_running'
     : hasDraft
@@ -269,21 +292,27 @@ export async function checkAgents(ws: Workspace, agents: Provider[], report: Pro
   const failures: string[] = [];
   const toolFailures: string[] = [];
   let codexProfileId: string | undefined;
+  let codexVerifiedAt: number | undefined;
+  let codexDegraded = false;
+  const settings = await config();
   for (const provider of new Set(agents)) {
     cancellation?.throwIfAborted();
-    if (options.reuse && cached?.agents.includes(provider)) {
+    if (options.reuse && cached?.agents.includes(provider) && !(provider === 'codex' && cached.codexDegraded)) {
       const currentLaunch = provider === 'codex' ? await resolveAgent(ws, 'codex').catch(() => undefined) : undefined;
       if (provider !== 'codex' || (currentLaunch && currentLaunch.profileId === cached.codexProfileId)) {
-        if (provider === 'codex') codexProfileId = cached.codexProfileId;
+        if (provider === 'codex') { codexProfileId = cached.codexProfileId; codexVerifiedAt = cached.codexVerifiedAt; }
         available.push(provider);
         continue;
       }
     }
-    report(`正在验证 ${provider}（最长 60 秒）`);
-    const timeout = AbortSignal.timeout(60000);
+    const seconds = provider === 'codex' ? probeBudgetSeconds(settings.workspaceCodexProbeSeconds?.[ws.name]) : 60;
+    report(`正在验证 ${provider}（最长 ${seconds} 秒）`);
+    const timeout = AbortSignal.timeout(seconds * 1000);
+    let attemptedProfile: string | undefined;
     try {
       let reply: string | undefined;
       const { profileId, close, ...launch } = await agentLaunch(ws, provider, [], true);
+      attemptedProfile = profileId;
       try {
         await runAgent({ provider, cwd: stateDir(ws), ...launch,
           prompt: 'Reply exactly RIG_OK without tools.', signal: cancellation ? anySignal([timeout, cancellation]) : timeout }, event => {
@@ -291,14 +320,24 @@ export async function checkAgents(ws: Workspace, agents: Provider[], report: Pro
         });
       } finally { await close?.(); }
       if (reply?.trim() !== 'RIG_OK') throw new Error('Agent 未返回预期回复');
-      if (provider === 'codex') codexProfileId = profileId;
+      if (provider === 'codex') { codexProfileId = profileId; codexVerifiedAt = Date.now(); }
       available.push(provider);
       report(`${provider} 容器内无头调用成功`);
     } catch (error) {
       cancellation?.throwIfAborted();
       const message = String(error);
-      const reason = error instanceof AgentConfigError ? error.message : timeout.aborted ? '无头探测超时（60 秒）；检查容器内模型地址、网络和认证'
-        : /unauthorized|\b401\b|not logged in|missing.*api.key|authentication required/i.test(message) ? '模型认证失败；检查容器内登录或 API 密钥'
+      const failure = modelProbeFailure(message, timeout.aborted);
+      if (provider === 'codex' && !options.tools && !(error instanceof AgentConfigError) && failure === 'timeout' &&
+          attemptedProfile && attemptedProfile === cached?.codexProfileId && cached.agents.includes('codex') && recentProbe(cached.codexVerifiedAt)) {
+        codexProfileId = attemptedProfile;
+        codexVerifiedAt = cached.codexVerifiedAt;
+        codexDegraded = true;
+        available.push(provider);
+        report(`codex：探测超时（${seconds} 秒），暂沿用同容器、同配置的近期成功记录`);
+        continue;
+      }
+      const reason = error instanceof AgentConfigError ? error.message : failure === 'auth' ? '模型认证失败；检查容器内登录或 API 密钥'
+        : failure === 'timeout' ? `无头探测超时（${seconds} 秒）；检查容器内模型地址、网络和认证`
         : message.includes('未返回预期回复') ? '未返回预期的探测回复' : '无头调用失败；检查容器内 CLI、模型凭证和网络';
       const diagnostic = `${provider}：${reason}`;
       failures.push(diagnostic);
@@ -320,7 +359,7 @@ export async function checkAgents(ws: Workspace, agents: Provider[], report: Pro
   const after = await inspectContainer(ws);
   if (after.state === 'docker_unavailable') throw new Error('检测后无法查询 Docker，未保存验证结果');
   if (after.state !== 'running' || after.id !== id) throw new Error('检测期间容器发生变化，请重试');
-  await save(stateDir(ws), 'agents.json', { id, agents: available, codexProfileId: available.includes('codex') ? codexProfileId : cached?.codexProfileId, tools });
+  await save(stateDir(ws), 'agents.json', { id, agents: available, codexProfileId, codexVerifiedAt, codexDegraded, tools });
   const ready = available.filter(provider => typeof tools[provider] !== 'string');
   if (!ready.length || (options.tools && (failures.length || toolFailures.length))) {
     throw new Error(`Agent 验证未通过：${[...failures, ...toolFailures].join('；')}`);

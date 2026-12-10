@@ -97,6 +97,6 @@ export async function handleInitOrDoctor(command: 'init' | 'doctor', args: strin
     const spec = await active(ws).catch(() => undefined);
     const ready = spec?.app && await app(ws, 'health').then(() => true, () => false);
     console.log(`应用联调：${ready ? '就绪' : spec?.app ? '未就绪，运行 rig workspace status' : '未配置'}`);
-    console.log(`Git：${settings.workspaceGit?.[ws.name] || settings.git ? '使用 Rig 提交身份' : '沿用仓库和容器配置'}`);
+    console.log(`Git：${settings.workspaceGit?.[ws.name] || settings.git ? '使用 Rig 提交身份' : '默认继承宿主 Git 全局配置'}`);
   }
 }

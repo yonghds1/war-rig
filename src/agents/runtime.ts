@@ -17,11 +17,14 @@ export interface AgentRequest {
   prompt: string;
   images?: AgentImage[];
   sessionId?: string;
+  forkSession?: boolean;
   signal?: AbortSignal;
   options?: string[];
   launcher?: string[];
   env?: NodeJS.ProcessEnv;
   onTextDelta?: (text: string) => void;
+  onModel?: (model: string) => void;
+  onSessionId?: (id: string) => void;
 }
 
 export function agentArgs(provider: Provider, sessionId?: string, hasImages = false): string[] {
@@ -136,13 +139,25 @@ export async function runAgent(request: AgentRequest,
   const images = request.images ?? [];
   const hasImages = images.length > 0;
   const args = agentArgs(request.provider, request.sessionId, hasImages);
+  if (request.forkSession) {
+    if (!request.sessionId) throw new Error('会话分叉需要父会话 ID');
+    if (request.provider === 'codex') args[1] = 'fork';
+    else args.push('--fork-session');
+  }
   const imageOptions = request.provider === 'codex' && hasImages ? images.flatMap(image => ['-i', image.path]) : [];
   args.splice(request.provider === 'codex' ? (request.sessionId ? 2 : 1) : 0, 0, ...(request.options ?? []), ...imageOptions);
   const stdinPayload = await encodeStdinPayload(request);
   const command = [...(request.launcher ?? []), request.executable ?? request.provider, ...args];
   const child = spawn(command[0], command.slice(1), {
-      cwd: request.cwd, env: request.env, signal: request.signal, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+      cwd: request.cwd, env: request.env, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     });
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  const kill = (signal: NodeJS.Signals) => {
+    try { if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, signal); else child.kill(signal); } catch { /* exited */ }
+  };
+  const abort = () => { kill('SIGTERM'); killTimer ??= setTimeout(() => kill('SIGKILL'), 1500); };
+  request.signal?.addEventListener('abort', abort, { once: true });
+  if (request.signal?.aborted) abort();
   const exit = new Promise<number | null>((resolve, reject) => {
     child.once('error', reject);
     child.once('close', resolve);
@@ -150,7 +165,7 @@ export async function runAgent(request: AgentRequest,
   let diagnostic = '';
   let eventError = '';
   let rawOut = '';
-  let sessionId = request.sessionId;
+  let sessionId = request.forkSession ? undefined : request.sessionId;
   let failed = false;
   child.stderr.setEncoding('utf8').on('data', (text: string) => {
     diagnostic = (diagnostic + text).slice(-4096);
@@ -166,10 +181,16 @@ export async function runAgent(request: AgentRequest,
         continue;
       }
       if (request.provider === 'codex' && event.type === 'thread.started' && typeof event.thread_id === 'string') {
-        sessionId = event.thread_id;
+        if (!request.forkSession || event.thread_id !== request.sessionId) {
+          sessionId = event.thread_id; request.onSessionId?.(sessionId);
+        }
       }
+      if (request.provider === 'codex' && event.type === 'thread.started' && typeof event.model === 'string') request.onModel?.(event.model);
+      if (request.provider === 'claude' && event.type === 'system' && event.subtype === 'init' && typeof event.model === 'string') request.onModel?.(event.model);
       if (request.provider === 'claude' && typeof event.session_id === 'string') {
-        sessionId = event.session_id;
+        if (!request.forkSession || event.session_id !== request.sessionId) {
+          sessionId = event.session_id; request.onSessionId?.(sessionId);
+        }
       }
       if (request.provider === 'codex' && (event.type === 'response.output_text.delta' || event.type === 'agent_message.delta')) {
         const delta = event.delta;
@@ -189,6 +210,7 @@ export async function runAgent(request: AgentRequest,
   };
   try {
     const [code] = await Promise.all([exit, read()]);
+    if (request.signal?.aborted) throw new Error('Agent aborted');
     if (code !== 0 || failed) {
       const detail = diagnostic.trim() || eventError.trim() || rawOut.trim();
       throw new Error(`${request.provider} 执行失败（退出码 ${code}）${detail ? `：${detail}` : ''}`);
@@ -196,7 +218,10 @@ export async function runAgent(request: AgentRequest,
     if (!sessionId) throw new Error(`${request.provider} 未返回会话 ID`);
     return sessionId;
   } catch (error) {
-    child.kill();
+    kill('SIGTERM');
     throw error;
+  } finally {
+    clearTimeout(killTimer);
+    request.signal?.removeEventListener('abort', abort);
   }
 }

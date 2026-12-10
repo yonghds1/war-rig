@@ -24,6 +24,8 @@ export interface Message {
   attachments?: IncomingAttachment[];
   remoteImages?: WeComMedia[];
   sender?: string;
+  /** Set by the authenticated channel adapter, never inferred from message text. */
+  verifiedAudience?: { sender: string; kind: 'private' | 'group' };
   reply?: ReplyCapability;
 }
 
@@ -146,7 +148,7 @@ export function incoming(frame: Frame, user: string | undefined): Message | unde
     chat: body.chatid || body.from.userid,
     text,
     ...(remoteMedia.length ? { remoteImages: remoteMedia } : {}),
-    ...(user === undefined ? { sender: body.from.userid } : {}),
+    ...(user === undefined ? { sender: body.from.userid } : { verifiedAudience: { sender: body.from.userid, kind: 'private' } }),
   };
 }
 
@@ -209,7 +211,7 @@ export class WeCom {
     return this.replies.reply(reqId);
   }
 
-  constructor(url = 'wss://openws.work.weixin.qq.com') {
+  constructor(url = 'wss://openws.work.weixin.qq.com', private diagnostic: (text: string) => void = text => console.warn(text)) {
     this.socket = new WebSocket(url, {
       handshakeTimeout: 10000,
       perMessageDeflate: false,
@@ -263,11 +265,11 @@ export class WeCom {
           }
         } else if (this.ready && frame.cmd === 'aibot_msg_callback' && frame.body?.chattype === 'single' &&
             (user === undefined || frame.body?.from?.userid === user)) {
-          console.warn('忽略未支持的企微消息帧', { msgtype: frame.body?.msgtype, keys: Object.keys(frame.body ?? {}) });
+          this.diagnostic('忽略未支持的企微消息帧');
         } else if (frame.headers?.req_id && typeof frame.errcode === 'number') {
           this.pending.get(frame.headers.req_id)?.resolve(frame);
         }
-      } catch { console.error('企微消息解析失败'); }
+      } catch { this.diagnostic('企微消息解析失败'); }
     });
     let timer: ReturnType<typeof setInterval> | undefined;
     try {
@@ -302,7 +304,7 @@ export class WeCom {
         const mediaId = await this.uploadImage(image);
         await this.request('aibot_send_msg', { chatid: chat, msgtype: 'image', image: { media_id: mediaId } });
       } catch (error) {
-        console.warn(`企微图片发送失败（${image}）：${error instanceof Error ? error.message : String(error)}`);
+        this.diagnostic(`企微图片发送失败：${error instanceof Error ? error.message.split('\n')[0] : '未知错误'}`);
       }
     }
   }

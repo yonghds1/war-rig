@@ -1,0 +1,7 @@
+# Preview observation protocol v1
+
+Application `status?: string[]` is an optional argv command, validated alongside start/stop/health and run via Docker exec at validated application cwd. Four-second timeout, 64-KiB output cap. JSON fields: version=1, mode=dev|preview|null, state=running|stopped|switching|failed|unknown, healthy=boolean|null, optional targetMode=dev|preview. No default inference. Additional fields are ignored.
+
+`src/sandbox/app-status.ts` owns parsing/query/formatting. `src/host/app-observer.ts` owns per-workspace deduplication and last successful observation. `app.snapshot` events carry workspace, checkedAt and observation availability; TUI stores snapshots by workspace. Failed/stopped queries retain previous observation explicitly labeled as historical. No query executes from the draw loop. Queries are triggered by startup, workspace changes, completed task/application operations and a 15-second timer. Shutdown prevents late publication. Legacy missing commands are unsupported, not dev; invalid JSON/timeouts are unconfirmed, not stopped. Model validation is not required for the query.
+
+Tests: parser negative cases, snapshot formatting, query coalescing, failure preservation, shutdown suppression, cross-workspace sidebar isolation; full existing regression suite. Project script migration is a separate integration step and must not be invented from dialogue text.

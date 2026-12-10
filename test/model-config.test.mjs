@@ -159,7 +159,7 @@ else if (args[0] === 'exec' && args[1] === '-i') {
         runtime = new Runtime(baseConfig, async (_c, text) => { replies.push(text); });
         await runtime.receive({ id: 'm1', chat: 'c1', text: 'hello' });
         assert.equal(replies.at(-1), '[rt-ws] ok:native');
-        let saved = JSON.parse(await readFile(join(wsState, 'session.json'), 'utf8'));
+        let saved = JSON.parse(await readFile(join(wsState, 'session-local.json'), 'utf8'));
         assert.equal(saved.model, undefined);
         await runtime.close();
 
@@ -171,7 +171,7 @@ else if (args[0] === 'exec' && args[1] === '-i') {
         await runtime.receive({ id: 'm2', chat: 'c1', text: 'dispatch-default' });
         await runtime.idle();
         assert.ok(replies.includes('[rt-ws] dispatched:default/codex-model'));
-        saved = JSON.parse(await readFile(join(wsState, 'session.json'), 'utf8'));
+        saved = JSON.parse(await readFile(join(wsState, 'session-local.json'), 'utf8'));
         assert.equal(saved.model, 'default/codex-model');
 
         await runtime.receive({ id: 'm3', chat: 'c1', text: 'dispatch-explicit' });
@@ -186,7 +186,7 @@ else if (args[0] === 'exec' && args[1] === '-i') {
         }, async (_c, text) => { replies.push(text); });
         await runtime.receive({ id: 'm4', chat: 'c1', text: 'check main override' });
         assert.equal(replies.at(-1), '[rt-ws] ok:main/codex-model');
-        saved = JSON.parse(await readFile(join(wsState, 'session.json'), 'utf8'));
+        saved = JSON.parse(await readFile(join(wsState, 'session-local.json'), 'utf8'));
         assert.equal(saved.model, 'main/codex-model');
 
         const invocations = (await readFile(childArgsLog, 'utf8')).trim().split('\n').map(l => JSON.parse(l));

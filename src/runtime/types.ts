@@ -1,6 +1,6 @@
 import type { Workspace } from '../sandbox/index.js';
 
-export type Send = (chat: string, text: string, options?: { images?: string[]; suppressDisplay?: boolean }) => Promise<void>;
+export type Send = (chat: string, text: string, options?: { channelId?: string; images?: string[]; suppressDisplay?: boolean }) => Promise<void>;
 
 export type ReplyContext = { id: string; workspace: string; chat: string; channelId?: string };
 export type ReplyDisplayEvent = ReplyContext & {
@@ -17,15 +17,27 @@ export type Execution = {
   acceptedAt: string;
   ws: Workspace;
   chat: string;
+  channelId?: string;
+  localSession?: string;
   refresh?: Promise<void>;
   refreshStatus?: string;
   controller: AbortController;
   status: string;
   result: string;
+  timeoutMinutes?: number; deadlineAt?: number; providerSessionId?: string;
+  requestedModel?: string; reportedModel?: string;
   startedAt?: number;
+  summary?: string;
+  role?: string;
+  agent?: string;
+  lastEventAt?: number;
   currentStep?: string;
   recentSteps?: string[];
   followUp?: string;
+  pendingInput?: string;
+  pauseRequested?: boolean;
+  forkSessionId?: string;
+  parentTaskId?: string;
   timer?: NodeJS.Timeout;
 };
 

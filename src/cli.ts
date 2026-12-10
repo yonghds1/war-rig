@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { handleNew, handleResume } from './cli/resume.js';
 import { createRequire } from 'node:module';
 import { bridge } from './agents/mcp.js';
 import { handleChannel, handleCodex, handleConfig, handleGit, handleMcp, handleModel, handlePlugin, handleRole, handleWeCom } from './cli/config.js';
@@ -27,10 +28,12 @@ Usage:
   rig role unbind <role>
   rig doctor
   rig config progress <minutes>
+  rig config task-timeout <minutes|0|clear>
   rig config main <codex|claude>
   rig config preview <port|clear>
   rig git identity <name> <email> [workspace]
   rig git identity clear [workspace]
+  rig git identity promote <workspace> [--force]
   rig channel list
   rig channel setup [id] [args...]
   rig channel bind <id> [args...]
@@ -42,6 +45,7 @@ Usage:
   rig workspace add <name> <path>
   rig workspace use <name>
   rig workspace <init|activate|start|stop|restart|app-activate|app-start|app-stop|app-restart|app-clean|status|doctor|rebuild|recreate|session-reset> [name]
+  rig workspace shell [name] [--start] [--shell executable]
   rig workspace preview <port|clear> [name]
   rig workspace doctor [name] [--tools]
   rig workspace refresh <service> [name]
@@ -56,7 +60,9 @@ Usage:
   rig ask [-i <image>]... <message>
   rig task <id>
   rig logs [--follow] [--task <id>]
-  rig start [--prepare]`;
+  rig start [--tui]
+  rig resume [session-id] [--tui]
+  rig new [--tui]`;
 
 async function main(args: string[]) {
   const [command, action, name, path] = args;
@@ -95,6 +101,8 @@ async function main(args: string[]) {
     await showLogs(workspace(settings), args.includes('--follow'), index < 0 ? undefined : args[index + 1]);
     return;
   }
+  if (command === 'resume') return handleResume(args, settings, version);
+  if (command === 'new') return handleNew(args, settings, version);
   if (command === 'start') return handleStart(args, settings, version);
   throw new Error('未知命令，运行 rig --help 查看用法');
 }

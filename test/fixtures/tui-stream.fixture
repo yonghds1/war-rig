@@ -1,0 +1,11 @@
+import { createReadStream } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { TuiUi } from './dist/ui/tui/index.js';
+
+const ui = new TuiUi({ workspace: 'stream', localChat: 'local', workspaces: ['stream'], agent: 'test', channel: 'test', onOutput() {} });
+const pipe = createReadStream(null, { fd: Number(process.env.RIG_TEST_FD) });
+const input = createInterface({ input: pipe });
+ui.open({ send() {}, quit() { ui.close(); input.close(); pipe.destroy(); }, image() {}, attachments: () => 0, removeImage() {}, error(error) { throw error; } });
+if (process.env.RIG_TEST_SANDBOX) { ui.render({ kind: 'progress', scope: 'sandbox', text: process.env.RIG_TEST_SANDBOX }); setTimeout(() => ui.refresh(), 60); }
+let revision = 0;
+input.on('line', line => ui.render({ kind: 'reply', session: { sessionId: 'one', workspace: 'stream', chat: 'local' }, revision: ++revision, ...JSON.parse(line) }));

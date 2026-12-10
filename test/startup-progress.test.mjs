@@ -36,7 +36,7 @@ run) touch "$FIXTURE_ROOT/running" ;;
 inspect)
   [ -e "$FIXTURE_ROOT/running" ] || { echo "Error: No such object: rig-demo" >&2; exit 1; }
   case "$3" in
-    '{{json .Mounts}}') printf '[{"Source":"%s/code","Destination":"/workspace"}]\\n' "$FIXTURE_ROOT" ;;
+    '{{json .Mounts}}') printf '[{"Source":"%s/code","Destination":"/workspace"},{"Source":"%s/workspaces/demo/agent-home","Destination":"/rig-agent"}]\\n' "$FIXTURE_ROOT" "$RIG_HOME" ;;
     '{{.Image}}') echo fixture-image ;;
     '{{.State.Running}}') echo true ;;
     *) echo container-id ;;

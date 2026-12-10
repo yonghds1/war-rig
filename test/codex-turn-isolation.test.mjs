@@ -15,7 +15,7 @@ createInterface({ input: process.stdin }).on('line', line => {
  const req = JSON.parse(line);
  if (req.method === 'initialize') emit({ id: req.id, result: {} });
  if (req.method === 'thread/start') emit({ id: req.id, result: { thread: { id: 'thread' } } });
- if (req.method === 'turn/interrupt') emit({ id: req.id, result: {} });
+ if (req.method === 'turn/interrupt') { emit({ id: req.id, result: {} }); emit({ method: 'turn/completed', params: { threadId: req.params.threadId, turn: { id: req.params.turnId, status: 'interrupted' } } }); }
  if (req.method !== 'turn/start') return;
  const turnId = 'turn-' + (++seq);
  if (seq === 1) {

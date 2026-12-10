@@ -1,3 +1,6 @@
+import { taskTimeoutMinutes, taskTimeoutLabel } from '../runtime/task-deadline.js';
+import { configureCredential, credentialMounts, inheritCredential, projectUrl, removeCredential } from '../core/git-credential.js';
+import { projectGitPath, resolveGitIdentity } from '../sandbox/git-identity.js';
 import { chooseChannel, getChannelPlugin, listChannels, resolveConfiguredChannel } from '../channels/index.js';
 import { effectivePreviewPort, getChannelConfig, home, mcpServerName, parsePreviewPort, removeChannelConfig, save, setChannelConfig, workspace, type Config, type McpServerConfig } from '../core/config.js';
 import { prompt } from '../core/prompt.js';
@@ -131,8 +134,79 @@ export async function handleRole(action: string | undefined, args: string[], set
 }
 
 export async function handleGit(action: string | undefined, args: string[], settings: Config): Promise<boolean> {
+  if (action === 'credential') {
+    const [operation, flag, ...rest] = args.slice(2);
+    const ws = flag === '--workspace' && rest[0] ? workspace(settings, rest.shift()!) : undefined;
+    if (!ws && flag !== '--global') throw new Error('请指定 --global 或 --workspace <name>');
+    if (operation === 'status' && !rest.length) {
+      if (ws) console.log(`Git 凭证挂载：${(await credentialMounts(ws.name)).length} 个目录（不代表已鉴权）`);
+      else console.log('全局凭证仅对按项目显式授权的工作区可用');
+      return true;
+    }
+    if (operation === 'configure' && rest.length <= 1) {
+      if (!process.stdin.isTTY) throw new Error('录入令牌需要交互终端');
+      const url = projectUrl(rest[0] ?? await prompt('GitLab 项目 URL（须和远端一致）：'));
+      const username = await prompt('GitLab 用户名：');
+      const token = await prompt('GitLab Token：', true);
+      await configureCredential(ws?.name, url, username, token);
+      console.log('凭证已保存；首次接入旧容器需停止并重建。');
+      return true;
+    }
+    if (operation === 'remove' && rest.length === 1) {
+      await removeCredential(ws?.name, rest[0]);
+      console.log('凭证文件已删除；如令牌曾被读取，请在 GitLab 侧撤销。');
+      return true;
+    }
+    if (ws && rest.length === 1 && (operation === 'inherit' || operation === 'uninherit')) {
+      const { execute, container } = await import('../sandbox/spec.js');
+      if (operation === 'uninherit') {
+        const { stdout } = await execute('docker', ['ps', '--filter', `name=^/${container(ws)}$`, '--format', '{{.Names}}']);
+        if (stdout.trim()) throw new Error('请先停止工作区容器，再撤销全局凭证授权');
+      }
+      await inheritCredential(ws.name, rest[0], operation === 'inherit');
+      console.log('授权已更新；已有容器需重建。');
+      return true;
+    }
+    throw new Error('用法：rig git credential <configure|status|remove|inherit|uninherit> <--global|--workspace name> [project-url]');
+  }
   if (action !== 'identity') return false;
   const [gitName, email, scope, ...extra] = args.slice(2);
+  if (args.includes('--project')) {
+    const query = gitName === 'clear' || gitName === 'status';
+    const [flag, name, projectFlag, path, ...rest] = args.slice(query ? 3 : 4);
+    if (flag !== '--workspace' || !name || projectFlag !== '--project' || !path || rest.length) {
+      throw new Error('项目身份用法：rig git identity <name> <email> | clear | status，后接 --workspace <name> --project <repo-path>');
+    }
+    const ws = workspace(settings, name);
+    const key = await projectGitPath(ws, path);
+    const entries = { ...(Object.hasOwn(settings.projectGit ?? {}, ws.name) ? settings.projectGit![ws.name] : {}) };
+    if (gitName === 'status') {
+      const result = Object.hasOwn(entries, key) ? { identity: entries[key], source: '项目配置' } : await resolveGitIdentity(settings, ws.name);
+      console.log(result.identity ? `${result.identity.name} <${result.identity.email}> · ${result.source}（Rig 默认值）` : result.source);
+      return true;
+    }
+    if (gitName === 'clear') delete entries[key];
+    else Object.defineProperty(entries, key, { value: gitIdentity(gitName, email), enumerable: true, configurable: true });
+    settings.projectGit = { ...settings.projectGit, [ws.name]: entries };
+    await save(home, 'config.json', settings);
+    return true;
+  }
+  if (gitName === 'promote') {
+    if (!email || !(args.length === 4 || (args.length === 5 && scope === '--force'))) {
+      throw new Error('用法 rig git identity promote <workspace> [--force]');
+    }
+    const ws = workspace(settings, email);
+    const source = Object.hasOwn(settings.workspaceGit ?? {}, ws.name) ? settings.workspaceGit?.[ws.name] : undefined;
+    if (!source) throw new Error(`${ws.name} 没有显式配置的 Rig 工作区 Git 提交身份`);
+    const identity = gitIdentity(source.name, source.email);
+    if (settings.git && (settings.git.name !== identity.name || settings.git.email !== identity.email) && scope !== '--force') {
+      throw new Error('Rig 已有不同的全局 Git 提交身份；如需覆盖请加 --force');
+    }
+    settings.git = identity;
+    await save(home, 'config.json', settings);
+    console.log(`已将 ${ws.name} 的 Git 提交身份复制为 Rig 全局默认`);
+    return true;
+  }
   if (gitName === 'clear' && args.length <= 4) {
     if (email) {
       const ws = workspace(settings, email);
@@ -142,12 +216,12 @@ export async function handleGit(action: string | undefined, args: string[], sett
       console.log(`已清除 ${ws.name} 的工作区 Git 提交身份`);
     } else {
       delete settings.git;
-      console.log('已清除全局 Git 提交身份，将沿用仓库和容器配置');
+      console.log('已清除全局 Git 提交身份，默认继承宿主 Git 全局配置');
     }
     await save(home, 'config.json', settings);
     return true;
   }
-  if (!gitName || !email || extra.length) throw new Error('用法 rig git identity <name> <email> [workspace] 或 rig git identity clear [workspace]');
+  if (!gitName || !email || extra.length) throw new Error('用法 rig git identity <name> <email> [workspace] 、rig git identity clear [workspace] 或 rig git identity promote <workspace> [--force]');
   const identity = gitIdentity(gitName, email);
   if (scope) {
     const ws = workspace(settings, scope);
@@ -167,6 +241,14 @@ export async function handleConfig(action: string | undefined, name: string | un
     settings.main = name;
     if (settings.roleModels) delete settings.roleModels.main;
     await save(home, 'config.json', settings);
+    return true;
+  }
+  if (action === 'task-timeout') {
+    const minutes = taskTimeoutMinutes(name === 'clear' ? 0 : name === undefined ? NaN : Number(name));
+    if (name === 'clear') delete settings.taskTimeoutMinutes;
+    else settings.taskTimeoutMinutes = minutes;
+    await save(home, 'config.json', settings);
+    console.log(`子任务总时限已设为 ${taskTimeoutLabel(minutes)}（下次启动 Rig 后对新任务生效）`);
     return true;
   }
   if (action === 'progress' && name) {

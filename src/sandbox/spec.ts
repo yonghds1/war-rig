@@ -1,3 +1,4 @@
+import { credentialHelper, credentialMounts } from '../core/git-credential.js';
 import { execFile } from 'node:child_process';
 import { copyFile, lstat, mkdir, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
@@ -7,6 +8,7 @@ import type { Sandbox, Workspace } from './types.js';
 
 export const execute = promisify(execFile);
 export const stateDir = (ws: Workspace) => join(home, 'workspaces', ws.name);
+export const agentHomeDir = (ws: Workspace) => join(stateDir(ws), 'agent-home');
 export const container = (ws: Workspace) => `rig-${ws.name}`;
 export const image = (ws: Workspace) => `${container(ws)}:dev`;
 
@@ -107,7 +109,7 @@ export async function validateApplication(ws: Workspace, app: Sandbox['app']) {
       if (new Set(hosts).size !== hosts.length) throw new Error('应用端口映射中宿主机端口不能重复');
     }
     if (!(await stat(await confined(ws.root, app.cwd))).isDirectory()) throw new Error('应用执行路径必须是目录');
-    for (const command of [app.start, app.stop, app.health, ...Object.values(app.refresh ?? {})]) {
+    for (const command of [app.start, app.stop, app.health, ...(app.status === undefined ? [] : [app.status]), ...Object.values(app.refresh ?? {})]) {
       if (!validCommand(command)) throw new Error('应用命令必须为非空参数数组');
     }
     if (app.infra !== undefined) {
@@ -246,7 +248,9 @@ export async function cloneCodeRepo(
     throw new Error(`目标目录 code/${targetDir} 已存在，请更换目录名或先清理后再试`);
   }
   const cloneTimeoutMs = 600_000;
-  const args = ['clone', ...(branch ? ['--branch', branch] : []), '--', url, targetPath];
+  const mounts = /^https?:\/\//i.test(url) ? await credentialMounts(ws.name) : [];
+  const credentialArgs = mounts.length ? ['-c', 'credential.useHttpPath=true', '-c', 'credential.helper=', '-c', `credential.helper=${credentialHelper(mounts.map(m => m.source))}`] : [];
+  const args = [...credentialArgs, 'clone', ...(branch ? ['--branch', branch] : []), '--', url, targetPath];
   try {
     await execute('git', args, {
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },

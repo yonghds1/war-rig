@@ -1,3 +1,5 @@
+import { codexHistoryPage, type HistoryPage } from './session-history.js';
+import { TurnCancellationUnconfirmed } from '../runtime/local-turns.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
@@ -15,6 +17,8 @@ export class CodexAppServerSession {
   private proc?: ChildProcessWithoutNullStreams;
   private nextId = 1;
   private threadId?: string;
+  private reportedModel?: string;
+  get currentModel() { return this.reportedModel; }
   private pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
   private turnListener?: (msg: RpcResponse) => void;
 
@@ -93,7 +97,34 @@ export class CodexAppServerSession {
     });
   }
 
-  async ensureReady(savedThreadId?: string): Promise<string> {
+  async listModels(): Promise<{ model: string; label: string; isDefault: boolean }[]> {
+    await this.request('initialize', { clientInfo: { name: 'rig', version: '0.2.1' } }, 4000);
+    const models: { model: string; label: string; isDefault: boolean }[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await this.request('model/list', { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) }, 5000);
+      if (!Array.isArray(page.data)) throw new Error('Codex 未返回模型列表');
+      for (const value of page.data) {
+        if (value && typeof value.model === 'string' && !value.hidden) models.push({ model: value.model, label: typeof value.displayName === 'string' ? value.displayName : value.model, isDefault: value.isDefault === true });
+      }
+      cursor = typeof page.nextCursor === 'string' && page.nextCursor ? page.nextCursor : undefined;
+      if (cursor && seen.has(cursor)) throw new Error('Codex 模型列表游标重复');
+      if (cursor) seen.add(cursor);
+      if (seen.size > 20) throw new Error('Codex 模型列表分页过多');
+    } while (cursor);
+    return models;
+  }
+
+  async historyPage(threadId: string, cursor?: string): Promise<HistoryPage> {
+    if (!this.proc) await this.request('initialize', { clientInfo: { name: 'rig', version: '0.2.1' } }, 4000);
+    const result = await this.request('thread/turns/list', {
+      threadId, limit: 20, sortDirection: 'desc', itemsView: 'full', ...(cursor ? { cursor } : {}),
+    }, 5000);
+    return codexHistoryPage(result);
+  }
+
+  async ensureReady(savedThreadId?: string, strict = false): Promise<string> {
     if (this.proc && this.threadId) return this.threadId;
     try {
       await this.request('initialize', {
@@ -108,10 +139,12 @@ export class CodexAppServerSession {
             sandbox: 'read-only',
             ...(this.config.model ? { model: this.config.model } : {}),
           }, 5000);
+          this.reportedModel = typeof resumed.model === 'string' ? resumed.model : undefined;
           const id = (resumed.thread as { id?: string } | undefined)?.id ?? savedThreadId;
           this.threadId = id;
           return id;
         } catch {
+          if (strict) throw new Error('Codex 上下文未能恢复；请检查原会话，或使用 rig new 开始新会话。');
           // Fall through to fresh thread/start if resume fails.
         }
       }
@@ -121,6 +154,7 @@ export class CodexAppServerSession {
         sandbox: 'read-only',
         ...(this.config.model ? { model: this.config.model } : {}),
       }, 5000);
+      this.reportedModel = typeof started.model === 'string' ? started.model : undefined;
       const id = (started.thread as { id?: string } | undefined)?.id;
       if (!id) throw new Error('missing thread id');
       this.threadId = id;
@@ -136,6 +170,7 @@ export class CodexAppServerSession {
     images?: { hostPath: string }[];
     signal: AbortSignal;
     onActivity?: () => void;
+    onSummaryDelta?: (itemId: string, index: number, delta: string) => void;
     onTextDelta?: (text: string) => void;
   }): Promise<{ reply: string; threadId: string }> {
     const threadId = this.threadId;
@@ -149,23 +184,31 @@ export class CodexAppServerSession {
     let reply = '';
     let activeTurnId: string | undefined;
     let settled = false;
+    let cancelling = false;
+    let cancelTimer: ReturnType<typeof setTimeout> | undefined;
     const earlyEvents: RpcResponse[] = [];
 
     return await new Promise((resolve, reject) => {
       const cleanup = () => {
         settled = true;
+        clearTimeout(cancelTimer);
         this.turnListener = undefined;
         options.signal.removeEventListener('abort', onAbort);
       };
       const onAbort = () => {
+        if (settled || cancelling) return;
+        cancelling = true;
         if (activeTurnId && this.proc) {
           void this.request('turn/interrupt', { threadId, turnId: activeTurnId }, 2000).catch(() => {});
         }
-        cleanup();
-        reject(new Error('Agent aborted'));
+        cancelTimer = setTimeout(() => {
+          cleanup();
+          this.close(); // Quarantine: never reuse an unacknowledged provider turn.
+          reject(new TurnCancellationUnconfirmed('停止未确认：后端未及时回应，已关闭连接隔离旧回合'));
+        }, 3000);
       };
       if (options.signal.aborted) {
-        onAbort();
+        reject(new Error('Agent aborted'));
         return;
       }
       options.signal.addEventListener('abort', onAbort, { once: true });
@@ -177,10 +220,16 @@ export class CodexAppServerSession {
         const eventTurnId = params?.turnId ?? turn?.id;
         if (params?.threadId !== undefined && params.threadId !== threadId) return;
         if (eventTurnId !== activeTurnId) return;
+        if (cancelling && msg.method !== 'turn/completed') return;
         options.onActivity?.();
         if (msg.method === 'item/agentMessage/delta' || msg.method === 'item/agent_message/delta') {
           const delta = msg.params?.delta;
           if (typeof delta === 'string') options.onTextDelta?.(delta);
+        } else if (msg.method === 'item/reasoning/summaryTextDelta') {
+          const { itemId, summaryIndex, delta } = params ?? {};
+          if (typeof itemId === 'string' && typeof summaryIndex === 'number' && Number.isSafeInteger(summaryIndex) && summaryIndex >= 0 && typeof delta === 'string' && delta) {
+            options.onSummaryDelta?.(itemId, summaryIndex, delta);
+          }
         } else if (msg.method === 'item/completed') {
           const item = msg.params?.item as { type?: string; text?: unknown } | undefined;
           if (item?.type === 'agentMessage' && typeof item.text === 'string') {
@@ -189,7 +238,8 @@ export class CodexAppServerSession {
         } else if (msg.method === 'turn/completed') {
           const turn = msg.params?.turn as { status?: string; error?: { message?: string } } | undefined;
           cleanup();
-          if (turn?.status === 'failed') {
+          if (cancelling) { reject(new Error('Agent aborted')); }
+          else if (turn?.status === 'failed') {
             reject(new Error(turn.error?.message || 'Codex turn failed'));
           } else {
             resolve({ reply, threadId });
@@ -217,6 +267,7 @@ export class CodexAppServerSession {
           return;
         }
         activeTurnId = id;
+        if (cancelling) void this.request('turn/interrupt', { threadId, turnId: id }, 2000).catch(() => {});
         for (const msg of earlyEvents.splice(0)) handleEvent(msg);
       }).catch(err => {
         if (settled) return;

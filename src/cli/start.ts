@@ -1,399 +1,379 @@
-import { spawn } from 'node:child_process';
+import { readLocalModelPreference, type LocalModelPreference } from '../core/local-model-preference.js';
+import { showModelPicker } from '../host/model-picker.js';
+import { recentSessionHistory } from '../host/session-history.js';
+import { modelOptions, defaultModelOptions } from '../core/roles.js';
+import { AppObserver } from '../host/app-observer.js';
+import { createSessionResume } from '../host/session-resume.js';
+import { InputHistory } from '../input/history.js';
 import { randomUUID } from 'node:crypto';
+import { CodexAppServerSession } from '../agents/codex-app-server.js';
+import { sessionFile, type SessionBinding } from '../core/sessions.js';
+import { sessionTasks } from '../core/tasks.js';
+import { stateDir } from '../sandbox/index.js';
 import { join } from 'node:path';
-import { clearLine, createInterface, cursorTo, emitKeypressEvents, type Key } from 'node:readline';
-import { setTimeout as delay } from 'node:timers/promises';
-import { resolveConfiguredChannel, type ChannelConnection, type ReplyCapability } from '../channels/index.js';
-import { parseInteractiveInput, type IncomingAttachment } from '../core/attachments.js';
-import { isPasteKey, readClipboardImage } from '../core/clipboard.js';
-import { effectivePreviewPort, getChannelConfig, home, save, workspace, type Config } from '../core/config.js';
-import { openLog } from '../core/logs.js';
-import { TaskOutbox, taskNoticeSummary } from '../core/outbox.js';
-import { Runtime } from '../runtime/index.js';
-import type { ReplyDisplayEvent } from '../runtime/types.js';
-import { activate, active, app, previewUrls, workspaceProgress } from '../sandbox/index.js';
+import { createInterface, emitKeypressEvents, type Key } from 'node:readline';
 
-export async function handleStart(args: string[], settings: Config, version: string) {
+import { resolveConfiguredChannel, type ReplyCapability } from '../channels/index.js';
+import type { IncomingAttachment } from '../core/attachments.js';
+import { isPasteKey } from '../core/clipboard.js';
+import { attachLineInput } from '../input/router.js';
+import { effectivePreviewPort, getChannelConfig, read, workspace, type Config } from '../core/config.js';
+import { openLog } from '../core/logs.js';
+
+import { createHost } from '../host/session.js';
+import { HostEventBus } from '../host/events.js';
+import { ConsoleUi } from '../ui/console.js';
+
+import { createInputHandler } from '../host/commands.js';
+import { createPasteHandler } from '../host/wiring.js';
+import { attachmentTag, createSubmit, localChatId, TurnTracker } from '../host/lifecycle.js';
+
+export async function handleStart(args: string[], settings: Config, version: string, localSession?: string, restored?: SessionBinding) {
+  const preference = localSession === undefined ? await readLocalModelPreference(stateDir(workspace(settings))) : undefined;
+  localSession ??= preference?.uid ?? 'local';
+  let next: { uid: string; binding: SessionBinding; workspace: string } | undefined;
+  do {
+    next = await runStart(args, settings, version, localSession, restored, restored ? undefined : preference);
+    if (next) {
+      settings = { ...settings, current: next.workspace };
+      localSession = next.uid;
+      restored = next.binding;
+    }
+  } while (next);
+}
+
+async function runStart(args: string[], settings: Config, version: string, localSession: string, restored?: SessionBinding, preference?: LocalModelPreference) {
+  let next: { uid: string; binding: SessionBinding; workspace: string } | undefined;
+  const invalid = args.slice(1).find(arg => arg !== '--tui');
+  if (invalid !== undefined) throw new Error(`rig start 不支持参数 ${JSON.stringify(invalid)}；用法：rig start [--tui]`);
+  const fullScreen = args.includes('--tui');
+  const terminal = !!(process.stdin.isTTY && process.stdout.isTTY);
+  if (fullScreen && (!terminal || process.env.TERM === 'dumb')) throw new Error('--tui 需要支持全屏的交互终端（stdin 和 stdout 均为 TTY）');
   if (!settings.main) throw new Error('请先运行 rig init');
   const ws = workspace(settings);
-  if (settings.agents.includes('codex') && settings.workspaceCodexDockerBoundary?.[ws.name] === undefined && !settings.workspaceCodexNativeUserns?.[ws.name]) {
-    settings.workspaceCodexDockerBoundary = { ...settings.workspaceCodexDockerBoundary, [ws.name]: true };
-    await save(home, 'config.json', settings);
+  if (preference) {
+    const binding = await read<SessionBinding | null>(join(stateDir(ws), sessionFile(preference.uid)), null);
+    if (binding && binding.provider !== preference.provider) {
+      localSession = randomUUID();
+      preference = { ...preference, uid: localSession };
+    }
   }
   const log = await openLog(ws);
   const channelPlugin = resolveConfiguredChannel(settings);
   const channelConfig = channelPlugin ? getChannelConfig(settings, channelPlugin.id) : undefined;
   const shutdown = new AbortController();
-  const terminal = !!(process.stdin.isTTY && process.stdout.isTTY);
   const hasChannel = Boolean(channelPlugin);
   const channelLabel = channelPlugin?.label ?? '聊天渠道';
   // 配置渠道后，即使非交互 stdin 关闭也要保持监听。
-  const input = terminal || !hasChannel ? createInterface({ input: process.stdin, output: process.stdout, terminal }) : undefined;
+  const input = !fullScreen && (terminal || !hasChannel) ? createInterface({ input: process.stdin, output: process.stdout, terminal }) : undefined;
   const sanitize = (text: string) => text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
-  let lastOutputAt = Date.now();
-  let terminalStreamActive = false;
-  let streamLabel = '';
-  let streamCommitted = false;
-  const finishTerminalStream = () => {
-    if (!terminalStreamActive) return;
-    terminalStreamActive = false;
-    process.stdout.write('\n');
-    if (!shutdown.signal.aborted) input?.prompt(true);
+  const tracker = new TurnTracker();
+  const localChat = localChatId();
+  const bus = new HostEventBus();
+  const tui = fullScreen ? new (await import('../ui/tui/index.js')).TuiUi({
+    workspace: ws.name, localChat, workspaces: Object.keys(settings.workspaces),
+    directories: settings.workspaces,
+    model: restored ? restored.model : preference ? preference.model ?? undefined : (modelOptions(settings, settings.roleModels?.main?.provider ?? settings.main, settings.roleModels?.main?.alias)[1]
+      ?? defaultModelOptions(settings, settings.roleModels?.main?.provider ?? settings.main)[1]),
+    agent: restored?.provider ?? preference?.provider ?? settings.roleModels?.main?.provider ?? settings.main, channel: channelLabel, onOutput: () => tracker.markOutput(),
+  }) : undefined;
+  const consoleUi = tui ? undefined : new ConsoleUi({
+    terminal,
+    sanitize,
+    isAborted: () => shutdown.signal.aborted,
+    localChat,
+    channelLabel,
+    onOutput: () => tracker.markOutput(),
+  });
+  const ui = tui ?? consoleUi!;
+  consoleUi?.setPrompt(() => input?.prompt(true));
+  bus.subscribe(event => { if (event.kind !== 'reply') ui.render(event); });
+  const print = (text: string) => ui.print(text);
+  const reportInputError = (error: unknown) => {
+    const text = error instanceof Error ? error.message : String(error);
+    if (tui) tui.showInputError(text);
+    else print(text);
   };
-  const printLine = (raw: string) => {
-    finishTerminalStream();
-    if (terminal && !shutdown.signal.aborted) { clearLine(process.stdout, 0); cursorTo(process.stdout, 0); }
-    console.log(raw);
-    if (terminal && !shutdown.signal.aborted) input?.prompt(true);
-  };
-  const print = (text: string) => { lastOutputAt = Date.now(); printLine(sanitize(text)); };
-  const replyLabel = (event: ReplyDisplayEvent) => {
-    if (event.chat === localChat) return '';
-    return event.channelId
-      ? `[${event.channelId} · ${event.workspace}] `
-      : `[${event.workspace}] `;
-  };
-  const observeReply = (event: ReplyDisplayEvent) => {
-    if (!terminal) return false;
-    const label = replyLabel(event);
-    if (event.type === 'delta') {
-      if (!terminalStreamActive || streamLabel !== label) {
-        finishTerminalStream();
-        if (label) process.stdout.write(sanitize(label));
-        streamLabel = label;
-        streamCommitted = false;
-        terminalStreamActive = true;
-      }
-      process.stdout.write(sanitize(event.delta ?? ''));
-      lastOutputAt = Date.now();
-      return true;
-    }
-    if (event.type === 'complete') {
-      if (!terminalStreamActive) {
-        if (label) process.stdout.write(sanitize(label));
-        process.stdout.write(sanitize(event.text) + '\n');
-        streamCommitted = true;
-        lastOutputAt = Date.now();
-        if (!shutdown.signal.aborted) input?.prompt(true);
-        return true;
-      }
-      streamCommitted = true;
-      finishTerminalStream();
-      lastOutputAt = Date.now();
-      return true;
-    }
-    finishTerminalStream();
-    return true;
-  };
-  const formatAttachmentTag = (index: number, kind: IncomingAttachment['kind'] = 'image', name?: string) => {
-    const label = kind === 'file' ? `[文件#${index}${name ? `:${sanitize(name)}` : ''}]` : `[图片#${index}]`;
-    return terminal && !process.env.NO_COLOR ? `\x1b[36m${label}\x1b[0m` : label;
-  };
-  const localChat = `local-${randomUUID()}`;
-  let channel: ChannelConnection | undefined;
-  let online = false;
-  let stage = '';
-  let delivered = '';
-  let notices = Promise.resolve();
-  const sync = () => {
-    const target = channelPlugin?.defaultTarget(channelConfig);
-    const connection = channel;
-    const summary = stage;
-    if (!online || !target || !connection || !summary || summary === delivered) return;
-    delivered = summary;
-    notices = notices.then(async () => {
-      if (connection !== channel || !online) return;
-      await connection.notify(target, `[${ws.name}] ${summary}`);
-    }).catch(() => {
-      log.record(`${channelLabel}启动进度发送失败`);
-      if (delivered === summary) delivered = '';
-    });
-  };
-  const outbox = channelPlugin && channelConfig ? new TaskOutbox(join(home, 'outbox', channelPlugin.outboxKey(channelConfig))) : undefined;
-  let flushing: Promise<void> | undefined;
-  let dirty = false;
-  const flushTaskNotices = () => {
-    dirty = true;
-    if (!outbox || !channel || !online || flushing) return;
-    const connection = channel;
-    dirty = false;
-    flushing = outbox.flush(async notice => {
-      if (connection !== channel || !online || shutdown.signal.aborted) throw new Error(`${channelLabel}不在线`);
-      await connection.notify(notice.chat, notice.text);
-    }).catch(() => { log.record(`${channelLabel}任务通知待补发`); }).finally(() => {
-      flushing = undefined;
-      if (dirty) flushTaskNotices();
-    });
-  };
-  const runtime = new Runtime(settings, async (chat, text, options) => {
-    if (!options?.suppressDisplay) print(`${chat === localChat ? '' : `[${channelLabel}] `}Furiosa > ${text}`);
-    if (chat !== localChat) {
-      if (!channel || !online) throw new Error(`${channelLabel}连接未就绪`);
-      if (!channelPlugin?.capabilities?.images && options?.images?.length) {
-        log.record(`${channelLabel}不支持图片，已降级为仅发送文本`);
-        await channel.notify(chat, text);
-      } else {
-        await channel.notify(chat, text, options);
-      }
-    }
-  }, log.record, async (chat, text) => {
-    if (chat === localChat) { print(text); return; }
-    if (!outbox) throw new Error(`${channelLabel}任务通知未配置`);
-    await outbox.push({ chat, text: taskNoticeSummary(text) });
-    print(`[${channelLabel}] ${text}`);
-    flushTaskNotices();
-  }, text => {
-    log.record(text);
-    print(`[沙盒] ${text}`);
-  }, observeReply);
-  let pendingTurns = 0;
-  let turnStartedAt: number | undefined;
+  const formatAttachmentTag = (index: number, kind: IncomingAttachment['kind'] = 'image', name?: string) =>
+    attachmentTag(index, kind, name ? sanitize(name) : undefined, terminal && !fullScreen && !process.env.NO_COLOR);
+  const host = createHost({
+    plugin: channelPlugin,
+    settings,
+    ws,
+    bus,
+    localSession,
+    explicitResume: !!restored,
+    localChat,
+    channelLabel,
+    record: log.record,
+    print,
+    onMessage: message => {
+      const tags = message.attachments?.map((item, index) => formatAttachmentTag(index + 1, item.kind, item.name)).join(' ');
+      const text = [message.text, tags].filter(Boolean).join(' ');
+      if (tui) tui.append(`你 · ${channelPlugin!.label}`, text, 'user');
+      else print([`[${channelPlugin!.label}] 你 >`, ...(message.text ? [sanitize(message.text)] : []), ...(tags ? [tags] : [])].join(' '));
+      submit(message.chat, message.text, `${channelPlugin!.id}:${message.id}`, message.attachments, channelPlugin!.id, message.reply, message.verifiedAudience);
+    },
+    aborted: () => shutdown.signal.aborted,
+    signal: shutdown.signal,
+    observeReply: event => ui.render({
+      kind: 'reply',
+      session: { sessionId: event.id, workspace: event.workspace, chat: event.chat, ...(event.channelId ? { channelId: event.channelId } : {}) },
+      type: event.type, text: event.text, revision: event.revision,
+      ...(event.delta !== undefined ? { delta: event.delta } : {}),
+    }),
+  });
+  const listener = host.listener;
+  const runtime = host.runtime;
+  if (restored) runtime.restoreMainIdentity(restored);
+  else if (preference) runtime.restoreMainPreference(preference);
+  const appObserver = tui ? new AppObserver((name, snapshot) => bus.emit({ kind: 'app.snapshot', workspace: name, snapshot })) : undefined;
+  const refreshApp = () => { void appObserver?.refresh(runtime.currentWorkspace()); };
+  const removeAppListener = bus.subscribe(event => {
+    if (event.kind === 'workspace.changed' || event.kind === 'operation.state' && event.status !== 'running' || event.kind === 'task.state' && !['preparing', 'running', 'finishing'].includes(event.status)) refreshApp();
+  });
+  const appPoll = appObserver ? setInterval(refreshApp, 15000) : undefined;
+  appPoll?.unref();
   const heartbeat = terminal ? setInterval(() => {
-    if (pendingTurns > 0 && turnStartedAt && !shutdown.signal.aborted && Date.now() - lastOutputAt >= 25_000) {
-      const elapsed = Math.max(1, Math.round((Date.now() - turnStartedAt) / 1000));
-      const formatted = elapsed >= 60 ? `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒` : `${elapsed} 秒`;
-      print(`[提示] 后台仍在处理中（已耗时 ${formatted}），请稍候...`);
-    }
+    const hint = tracker.idleHint();
+    if (hint && !shutdown.signal.aborted) print(hint);
   }, 30_000) : undefined;
   heartbeat?.unref();
-  const stop = () => { shutdown.abort(); input?.close(); channel?.close(); };
+  const stop = () => {
+    if (shutdown.signal.aborted) return;
+    shutdown.abort();
+    try { tui?.close(); } finally { input?.close(); listener?.connection()?.close(); }
+  };
   const stopped = new Promise<void>(resolve => shutdown.signal.addEventListener('abort', () => resolve(), { once: true }));
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   input?.on('SIGINT', stop);
   input?.on('close', () => { if (terminal) stop(); });
   input?.setPrompt('你 > ');
-  const incoming = new Set<Promise<void>>();
   const stagedAttachments: IncomingAttachment[] = [];
-  let pasting = false;
-  const submit = (chat: string, text: string, id = randomUUID() as string, attachments?: IncomingAttachment[], channelId?: string, reply?: ReplyCapability) => {
-    if ((!text.trim() && !attachments?.length) || shutdown.signal.aborted) return;
-    if (pendingTurns === 0) turnStartedAt = Date.now();
-    pendingTurns++;
-    const turn = runtime.receive({ id, chat, text, ...(attachments?.length ? { attachments } : {}), ...(channelId ? { channelId } : {}), ...(reply ? { reply } : {}) }).catch(error => {
-      const detail = error instanceof Error ? error.message.split('\n')[0] : '';
-      log.record(`主会话处理失败：${detail}`);
-      print(`主会话处理失败 ${detail}`);
-      if (chat !== localChat && channel && online && !shutdown.signal.aborted) {
-        void channel.notify(chat, `主会话处理失败：${detail || '未知错误'}`).catch(() => {});
-      }
-    }).finally(() => {
-      pendingTurns = Math.max(0, pendingTurns - 1);
-      if (pendingTurns === 0) turnStartedAt = undefined;
-    });
-    incoming.add(turn);
-    void turn.finally(() => incoming.delete(turn));
+  const inputHistory = new InputHistory();
+  const submit = createSubmit({
+    runtime,
+    tracker,
+    localChat,
+    aborted: () => shutdown.signal.aborted,
+    record: log.record,
+    print,
+    notifier: (chat, text, channelId) => {
+      if (channelId !== channelPlugin?.id) return Promise.resolve();
+      const current = listener?.connection();
+      if (!current || !listener?.online()) return Promise.reject(new Error(`${channelLabel}连接未就绪`));
+      return current.notify(chat, text);
+    },
+  });
+  const paste = createPasteHandler({
+    tracker,
+    staged: stagedAttachments,
+    print: reportInputError,
+    printTag: () => {
+      if (tui) { tui.clearInputNotice(); tui.refresh(); }
+      else print(formatAttachmentTag(stagedAttachments.length, 'image'));
+    },
+    aborted: () => shutdown.signal.aborted,
+  });
+  const pasteTextOrImage = async () => {
+    try {
+      const text = await (await import('../ui/tui/clipboard.js')).pasteText();
+      if (text) tui?.refresh();
+      // Text is inserted through the normal TUI paste path.
+      if (tui) tui.insertPastedText(text);
+    } catch {
+      await paste();
+    }
   };
   if (terminal && input) {
     emitKeypressEvents(process.stdin, input);
-    const onKeypress = (_str: string, key: Key) => {
-      if (shutdown.signal.aborted || pasting || !isPasteKey(key)) return;
-      pasting = true;
-      const task = readClipboardImage().then(
-        data => {
-          stagedAttachments.push({ kind: 'image', data });
-          if (!shutdown.signal.aborted) printLine(formatAttachmentTag(stagedAttachments.length, 'image'));
-        },
-        error => print(`读取剪贴板图片失败：${error instanceof Error ? error.message : String(error)}`),
-      ).finally(() => { pasting = false; });
-      incoming.add(task);
-      void task.finally(() => incoming.delete(task));
-    };
+    const onKeypress = (_str: string, key: Key) => { if (isPasteKey(key)) void paste(); };
     process.stdin.on('keypress', onKeypress);
     input.once('close', () => process.stdin.off('keypress', onKeypress));
   }
-  const handleLineInput = (raw: string) => {
-    const trimmed = raw.trim();
-    if (trimmed.startsWith('!')) {
-      const cmd = trimmed.slice(1).trim();
-      if (!cmd) {
-        print('用法：!<宿主机命令>，例如 !docker ps');
-        if (terminal) input?.prompt();
+  const handleLineInput = createInputHandler({
+    runtime,
+    previewPort: name => effectivePreviewPort(settings, name),
+    localChat,
+    staged: stagedAttachments,
+    tracker,
+    print,
+    resume: id => chooseSession(id),
+    model: async id => {
+      const wsName = runtime.currentWorkspace().name;
+      if (!id && tui) {
+        showModelPicker({runtime,tui,bus,localChat,wsName,shutdown:shutdown.signal,loading:()=>loadingHistory,hasAttachments:()=>stagedAttachments.length > 0,sanitize,print,reportInputError});
         return;
       }
-      const task = new Promise<void>(resolve => {
-        const child = spawn(process.env.SHELL || 'bash', ['-lc', cmd], {
-          cwd: ws.root,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        let output = '';
-        const append = (chunk: Buffer) => { output = (output + chunk.toString('utf8')).slice(-16000); };
-        child.stdout.on('data', append);
-        child.stderr.on('data', append);
-        const timer = setTimeout(() => child.kill('SIGTERM'), 60_000);
-        child.once('close', (code, sig) => {
-          clearTimeout(timer);
-          if (output.trim()) print(output.trimEnd());
-          if (code !== 0) print(`[命令退出 ${code ?? sig}]`);
-          resolve();
-        });
-        child.once('error', err => {
-          clearTimeout(timer);
-          print(`[命令执行失败] ${err.message}`);
-          resolve();
-        });
-      });
-      incoming.add(task);
-      void task.finally(() => incoming.delete(task));
-      if (terminal) input?.prompt();
-      return;
-    }
-    if (trimmed === '/help') {
-      print('快捷命令：/status 查看当前环境进度 | /workspace <名> 切换工作区 | /image <路径> 附带图片 | !<命令> 执行宿主机命令 | 直接发送自然语言对话');
-      if (terminal) input?.prompt();
-      return;
-    }
-    if (trimmed === '/status') {
-      const task = (async () => {
-        const wp = await workspaceProgress(ws);
-        const spec = await active(ws).catch(() => undefined);
-        const urls = spec?.app ? previewUrls(spec.app, effectivePreviewPort(settings, ws.name)) : [];
-        const appHealth = spec?.app && wp.stage === 'ready'
-          ? await app(ws, 'health').then(() => '就绪', () => '未就绪')
-          : spec?.app ? '未启动' : '未登记';
-        const exec = runtime.executionSummary(ws);
-        const appTask = runtime.appSummary(ws);
-        const execInfo = exec
-          ? ` | 任务=${exec.id}(${exec.status}${exec.elapsedSeconds !== undefined ? `, ${exec.elapsedSeconds}s` : ''})${exec.currentStep ? ` · ${exec.currentStep}` : ''}`
-          : '';
-        const appTaskInfo = appTask && appTask.status !== 'ready'
-          ? ` | 应用启动=${appTask.status}(${appTask.elapsedSeconds}s)${appTask.stage ? ` · ${appTask.stage}` : ''}`
-          : '';
-        print(`[状态] 阶段=${wp.stage} | 源码目录=${wp.codeDirs.join(', ') || '无'} | 可派发=${wp.readiness.agents.join(', ') || '无'} | 应用=${appHealth}${urls.length ? ` | 预览=${urls.join(' ')}` : ''}${appTaskInfo}${execInfo}`);
-      })().catch(error => {
-        print(`[状态] 查询失败：${error instanceof Error ? error.message : String(error)}`);
-      });
-      incoming.add(task);
-      void task.finally(() => incoming.delete(task));
-      if (terminal) input?.prompt();
-      return;
-    }
-    const parsed = parseInteractiveInput(raw);
-    const carried = stagedAttachments.splice(0);
-    if (parsed.paste) {
-      const task = readClipboardImage().then(
-        data => submit(localChat, parsed.text, undefined, [...carried, { kind: 'image', data }]),
-        error => print(`读取剪贴板图片失败：${error instanceof Error ? error.message : String(error)}`),
-      );
-      incoming.add(task);
-      void task.finally(() => incoming.delete(task));
-    } else {
-      const attachments = [...carried, ...(parsed.attachments ?? [])];
-      submit(localChat, parsed.text, undefined, attachments.length ? attachments : undefined);
-    }
-    if (terminal) input?.prompt();
-  };
-  let lineBuffer: string[] = [];
-  let lineTimer: ReturnType<typeof setTimeout> | undefined;
-  input?.on('line', line => {
-    if (!terminal) { handleLineInput(line); return; }
-    lineBuffer.push(line);
-    clearTimeout(lineTimer);
-    lineTimer = setTimeout(() => {
-      const combined = lineBuffer.splice(0).join('\n');
-      handleLineInput(combined);
-    }, 80);
+      if (id === 'reset') {
+        runtime.resetMainPreference();
+        bus.emit({kind:'main.model', workspace:wsName, chat:localChat, provider:runtime.mainProvider(), source:'requested'});
+        print('已清除本地偏好，恢复 Rig 默认。');
+        return;
+      }
+      const provider = runtime.mainProvider();
+      const providerLabel = provider === 'codex' ? 'Codex' : 'Claude Code';
+      const models = provider === 'codex' ? await runtime.codexModels() : [];
+      if (shutdown.signal.aborted || runtime.currentWorkspace().name !== wsName) return;
+      const select = (model: string | null) => {
+        if (shutdown.signal.aborted || runtime.currentWorkspace().name !== wsName) return;
+        runtime.selectMainAgentModel(provider, model, true);
+        tui?.setModel(model ? `${model}（下轮请求）` : `${providerLabel} 默认（下轮请求）`);
+        print(`已选择 ${model ?? `${providerLabel} 默认`}，下轮请求使用；已记住本地选择；模型可用性由 Agent 验证。`);
+      };
+      if (id) {
+        if (id === 'default') select(null);
+        else if (provider === 'claude' || models.some(m => m.model === id)) select(id);
+        else throw new Error('Codex 原生模型列表中没有此模型；使用 /model 查看');
+      } else if (provider === 'claude') {
+        print('当前主 Agent 为 Claude Code。使用 /model <原生模型别名或完整名称> 切换（例如 /model sonnet）；/model default 跟随 CLI 默认。名称由 Claude 验证，切换沿用当前会话，不修改配置。');
+      } else if (tui) tui.showSessionPicker([
+        { label: '跟随 Codex 默认（当前会话）', run: () => { try { select(null); } catch (e) { reportInputError(e); } } },
+        ...models.map(m => ({ label: `${sanitize(m.label)} · ${sanitize(m.model)}${m.isDefault ? ' · 原生默认' : ''}`, run: () => { try { select(m.model); } catch (e) { reportInputError(e); } } })),
+      ]);
+      else print('使用 /model <原生模型ID> 或 /model default：\n' + models.map(m => `${m.model}  ${m.label}`).join('\n'));
+    },
+    submit: tui ? (chat, text, id, attachments) => {
+      id ??= randomUUID();
+      if (!/^\/(?:workspace|ws)\s/u.test(text.trim())) {
+        const name = runtime.currentWorkspace().name;
+        inputHistory.add({ id, workspace: name, text, attachments: attachments ?? [] });
+      }
+      const tags = attachments?.map((item, index) => item.kind === 'image' ? `[#图片${index + 1}]` : formatAttachmentTag(index + 1, item.kind, item.name)).join(' ');
+      if (!/^\/(?:workspace|ws)\s/u.test(text.trim())) {
+        tui.append('你 · 本地', [text, tags].filter(Boolean).join('\n'), 'user');
+      }
+      submit(chat, text, id, attachments);
+    } : submit,
+    aborted: () => shutdown.signal.aborted,
+    signal: shutdown.signal,
+    ...(tui ? { showStatus: tui.showStatus.bind(tui) } : {}),
+    afterPrompt: () => { if (terminal) input?.prompt(); tui?.refresh(); },
   });
-  print(`Rig ${version} · 当前工作区 ${ws.name}`);
-  if (terminal) print('提示：输入 /status 秒查环境状态，/help 查看快捷命令，支持多行粘贴合并');
-  log.record(`Rig ${version} 启动`);
-  const progress = (text: string, diagnostic?: string) => {
-    stage = text;
-    log.record(text);
-    print(`[沙盒] ${text}${diagnostic ? ` ${diagnostic}` : ''}`);
-    sync();
-  };
-  const emptyCodeHint = '当前工作区尚未包含项目源码（缺少 code/ 或 code/ 为空）。请直接发送 Git 仓库地址（可附带分支名）让我下载到 code/，或自行将源码放入 code/ 后再配置沙盒';
-  const setup = args.includes('--prepare') ? (async () => {
-    const wp = await workspaceProgress(ws);
-    if (shutdown.signal.aborted) return;
-    if (wp.stage === 'need_code') { progress(emptyCodeHint); return; }
-    if (wp.stage === 'need_sandbox_draft') {
-      progress(`已有源码（${wp.codeDirs.join(', ')}），正在自动分析并生成沙盒配置`);
-      await runtime.planSandbox(ws, 'local', false, true);
-      if (shutdown.signal.aborted) return;
-    } else if (wp.stage === 'draft_pending_activate') {
-      await activate(ws);
-      progress('已自动启用沙盒草稿（.rig/sandbox/Dockerfile）');
-    }
-    await runtime.startup(ws, progress, text => {
-      log.record(`[沙盒] ${text}`);
-      print(`[沙盒] ${text}`);
-    });
-  })().catch(error => {
-    if (shutdown.signal.aborted) return;
-    const detail = error instanceof Error ? error.message.split('\n')[0] : '未知错误';
-    progress(`沙盒准备失败（${stage}）。仍可对话，开发未开放。`, detail);
-  }) : workspaceProgress(ws).then(async wp => {
-    if (shutdown.signal.aborted) return;
-    if (wp.stage === 'draft_pending_activate') {
-      await activate(ws);
-      progress('已自动启用沙盒草稿（.rig/sandbox/Dockerfile）；派发任务时将自动按需启动沙盒（也可发送「启动沙盒」或运行 rig workspace start 预热）');
-      return;
-    }
-    const summary = wp.stage === 'ready'
-      ? `已有沙盒可派发 ${wp.readiness.agents.join(', ')}`
-      : wp.stage === 'docker_unavailable'
-      ? '无法查询 Docker，仍可对话'
-      : wp.stage === 'need_code'
-      ? emptyCodeHint
-      : wp.stage === 'need_sandbox_draft'
-      ? `已有源码（${wp.codeDirs.join(', ')}），尚未配置开发沙盒；可直接对话触发分析生成草稿，或运行 rig workspace init`
-      : wp.readiness.reason ?? '可对话；派发任务时将自动按需启动沙盒（也可发送「启动沙盒」或运行 rig workspace start 预热）';
-    progress(summary);
-  }).catch(() => {
-    if (!shutdown.signal.aborted) progress('无法确认沙盒状态，仍可对话；请检查 rig workspace status');
+  let loadingHistory = !!restored;
+  const lineLoop = input ? attachLineInput(input, terminal, handleLineInput) : undefined;
+  let failure: { error: unknown } | undefined;
+  let setup: Promise<void> | undefined;
+  let starting = false;
+  let listenerTask: Promise<void> | undefined;
+  let retryNotices: ReturnType<typeof setInterval> | undefined;
+  const chooseSession = createSessionResume({
+    currentWorkspace: () => runtime.currentWorkspace(),
+    currentSession: { workspace: ws.name, uid: localSession },
+    currentSessionId: () => runtime.currentLocalSession(),
+    loading: () => loadingHistory,
+    // The command handler itself is tracked, so tracker.busy() would block every
+    // resume. Runtime owns the actual Agent/task/app lifecycle.
+    busy: () => runtime.busy() || starting,
+    hasDraft: () => !!tui?.hasDraft() || stagedAttachments.length > 0,
+    aborted: () => shutdown.signal.aborted,
+    print: text => tui ? tui.append('会话', text) : print(text),
+    ...(tui ? { picker: tui.showSessionPicker.bind(tui) } : {}),
+    preview: async (selected, target) => {
+      const env = { ...process.env };
+      delete env.RIG_WECOM_SECRET;
+      const reader = new CodexAppServerSession({ cwd: stateDir(target), options: [], env });
+      try {
+        const page = await reader.historyPage(selected.binding.id);
+        return page.messages.slice(-8).map(message => `${message.role === 'user' ? '你' : 'Furiosa'} · 历史 > ${sanitize(message.text).slice(0, 800)}`).join('\n\n');
+      } finally { reader.close(); }
+    },
+    switchTo: (selected, name) => { next = { uid: selected.uid, binding: selected.binding, workspace: name }; stop(); },
   });
-  const listen = async () => {
-    if (!channelPlugin || !channelConfig) return;
-    while (!shutdown.signal.aborted) {
-      const started = channelPlugin.connect(channelConfig, {
-        onMessage: message => {
-          const tags = message.attachments?.map((item, index) => formatAttachmentTag(index + 1, item.kind, item.name)).join(' ');
-          printLine([`[${channelPlugin.label}] 你 >`, ...(message.text ? [sanitize(message.text)] : []), ...(tags ? [tags] : [])].join(' '));
-          submit(message.chat, message.text, `${channelPlugin.id}:${message.id}`, message.attachments, message.channelId ?? channelPlugin.id, message.reply);
-        },
-        onReady: () => {
-          online = true;
-          print(`[${channelPlugin.label}] 已连接`);
-          log.record(`${channelPlugin.label}已连接`);
-          sync();
-          flushTaskNotices();
-        },
-        onImageError: (message, error) => {
-          const detail = error instanceof Error ? error.message.split('\n')[0] : '未知错误';
-          print(`[${channelPlugin.label}] 图片处理失败：${detail}`);
-          log.record(`${channelPlugin.label}图片下载或解密失败：${detail}`);
-          void channel?.notify(message.chat, `图片接收失败：${detail}`).catch(() => {});
-        },
-      });
-      if (!started) break;
-      channel = started.connection;
-      await started.done.catch(() => {
-        print(`[${channelPlugin.label}] 连接失败，稍后重试`);
-        log.record(`${channelPlugin.label}连接或订阅失败`);
-      });
-      online = false;
-      await delay(3000, undefined, { signal: shutdown.signal }).catch(() => {});
-    }
-  };
-  const listener = listen();
-  const retryNotices = setInterval(flushTaskNotices, 5000);
-  retryNotices.unref();
   try {
+    tui?.setHistoryLoading(loadingHistory);
+    tui?.open({
+      currentWorkspace: () => runtime.currentWorkspace(),
+      controlTask: async (action, workspace, taskId) => { await runtime.controlTask(action, workspace, localChat, taskId); },
+      stopTask: (workspace, taskId) => runtime.stopTask(workspace, taskId),
+      send: text => {
+        const command = text.trim();
+        if (command === '/help') tui.append('快捷键', 'PgUp/PgDn 阅读 · Ctrl+L 回到最新 · Ctrl+Q 退出');
+        if (command !== '/status') {
+          if (command === '/help' || /^\/(?:workspace|ws)\s/u.test(command) || command.startsWith('!')) tui.append('操作', text);
+        }
+        handleLineInput(text);
+      },
+      quit: stop, interrupt: () => {
+        const current = runtime.currentWorkspace();
+        void runtime.cancelCurrentLocalTurn({ workspace: current.name, localSession: runtime.currentLocalSession(), chat: localChat }).catch(error => tui?.showInputError(error instanceof Error ? error.message : String(error)));
+      },
+      retrieve: async () => {
+        const current = runtime.currentWorkspace();
+        if (tui?.hasDraft() || stagedAttachments.length) { tui?.showInputError('请先发送或清除已有草稿和附件'); return; }
+        const record = inputHistory.latest(current.name);
+        if (!record) { tui?.showInputError('没有可取回的本地消息'); return; }
+        if (record.unavailable) { tui?.showInputError('附件已超出历史保留上限，无法完整取回'); return; }
+        const revision = tui?.editRevision;
+        await runtime.cancelLocalTurn({ workspace: current.name, localSession: runtime.currentLocalSession(), chat: localChat, submissionId: record.id });
+        if (shutdown.signal.aborted || runtime.currentWorkspace().name !== current.name || tui?.editRevision !== revision || tui?.hasDraft() || stagedAttachments.length) return;
+        stagedAttachments.push(...record.attachments.map(a => ({ ...a })));
+        tui?.restoreDraft(record.text);
+        tui?.append('取回编辑', '原消息与模型上下文保留；修改后需主动发送。');
+      }, paste: () => void pasteTextOrImage(), image: () => void paste(), attachments: () => stagedAttachments.length,
+      removeImage: () => { stagedAttachments.pop(); },
+      error: error => { failure = { error }; stop(); },
+    });
+    print(`Rig ${version} · 当前工作区 ${ws.name}`);
+    if (terminal && !fullScreen) print('提示：输入 /status 秒查环境状态，/help 查看快捷命令，支持多行粘贴合并');
+    log.record(`Rig ${version} 启动`);
+    if (restored) {
+      const show = (label: string, text: string) => {
+        const safe = sanitize(text);
+        if (tui) tui.append(label, safe);
+        else print(`${label} > ${safe}`);
+      };
+      if (restored.provider === 'codex') {
+        const env = { ...process.env };
+        delete env.RIG_WECOM_SECRET;
+        const reader = new CodexAppServerSession({ cwd: stateDir(ws), options: [], env });
+        try {
+          const history = await recentSessionHistory(cursor => reader.historyPage(restored.id, cursor), () => shutdown.signal.aborted);
+          for (const message of history.messages) {
+            if (shutdown.signal.aborted) break;
+            const state = message.state === 'interrupted' ? ' · 已中断' : message.state === 'failed' ? ' · 失败' : '';
+            const label = `${message.role === 'user' ? '你 · 历史' : 'Furiosa · 历史'}${state}`;
+            if (tui) tui.append(label, sanitize(message.text), message.role === 'user' ? 'user' : 'agent');
+            else show(label, message.text);
+          }
+          if (!history.messages.length) show('会话', 'Codex 未返回可展示的聊天消息；发送消息时仍会尝试续接。');
+          if (history.nextCursor) show('会话', '已加载最近最多 100 轮，Codex 中还有更早记录。');
+        } catch (error) { if (!shutdown.signal.aborted) show('会话', `无法读取 Codex 历史：${error instanceof Error ? error.message : String(error)}；发送消息时仍会尝试续接。`); }
+        finally { reader.close(); }
+      } else show('会话', '该 Agent 暂不支持读取历史；发送消息时将尝试续接。');
+      for (const task of (await sessionTasks(ws.name, localSession)).slice(-8)) {
+        if (shutdown.signal.aborted) break;
+        const status = ['preparing', 'running', 'finishing'].includes(task.status) ? '状态未确认' : task.status;
+        show('历史任务', `${task.id} · ${status}${task.result ? `\n${task.result}` : ''}`);
+      }
+    }
+    loadingHistory = false;
+    tui?.setHistoryLoading(false);
+    if (shutdown.signal.aborted) return;
+    starting = true;
+    refreshApp();
+    setup = host.startup().finally(() => { starting = false; refreshApp(); });
+    listenerTask = listener?.start() ?? Promise.resolve();
+    retryNotices = setInterval(() => listener?.flushNotices(), 5000);
+    retryNotices.unref();
     if (!terminal && input) {
       await Promise.race([stopped, new Promise<void>(resolve => input.once('close', resolve))]);
-      if (!shutdown.signal.aborted) { await Promise.allSettled([...incoming, setup]); await runtime.idle(); }
+      if (!shutdown.signal.aborted) { await Promise.allSettled([tracker.drain(), setup]); await runtime.idle(); }
     } else await stopped;
+    if (failure) throw failure.error;
   } finally {
     stop();
-    clearTimeout(lineTimer);
+    appObserver?.close(); removeAppListener(); clearInterval(appPoll);
+    lineLoop?.dispose();
     clearInterval(heartbeat);
     clearInterval(retryNotices);
+    await tui?.closeTerminals();
     await runtime.close();
-    await Promise.allSettled([setup, listener, notices, flushing]);
+    await Promise.allSettled([setup, listenerTask]);
     await log.flush();
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
   }
+  return next;
 }

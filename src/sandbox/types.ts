@@ -24,6 +24,7 @@ export type Sandbox = {
     start: string[];
     stop: string[];
     health: string[];
+    status?: string[];
     refresh?: Record<string, string[]>;
     port?: number;
     ports?: AppPort[];
@@ -40,6 +41,8 @@ export type Verification = {
   id: string;
   agents: Provider[];
   codexProfileId?: string;
+  codexVerifiedAt?: number;
+  codexDegraded?: boolean;
   tools?: Partial<Record<Provider, string | true>>;
 };
 
@@ -49,4 +52,5 @@ export type Readiness = {
   modelAgents?: Provider[];
   tools?: Verification['tools'];
   reason?: string;
+  diagnostic?: string;
 };

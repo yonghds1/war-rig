@@ -85,7 +85,7 @@ if (process.argv[2] === 'image' && process.argv[3] === 'inspect') {
 test('only the bound private text sender can route a message', () => {
   const body = { msgid: 'm', chattype: 'single', msgtype: 'text', from: { userid: 'owner' }, text: { content: 'hello' } };
   const frame = { cmd: 'aibot_msg_callback', body };
-  assert.deepEqual(incoming(frame, 'owner'), { id: 'm', chat: 'owner', text: 'hello' });
+  assert.deepEqual(incoming(frame, 'owner'), { id: 'm', chat: 'owner', text: 'hello', verifiedAudience: { sender: 'owner', kind: 'private' } });
   assert.equal(incoming(frame, 'other'), undefined);
   assert.equal(incoming({ ...frame, body: { ...body, chattype: 'group' } }, 'owner'), undefined);
 });
@@ -106,6 +106,7 @@ test('parses WeCom image and mixed frames and decrypts downloaded media', async 
   };
   assert.deepEqual(incoming(imageFrame, 'owner'), {
     id: 'm-img',
+    verifiedAudience: { sender: 'owner', kind: 'private' },
     chat: 'owner',
     text: '',
     remoteImages: [{ kind: 'image', url: 'https://wecom.example/media/1', aeskey: 'k'.repeat(43) }],
@@ -128,6 +129,7 @@ test('parses WeCom image and mixed frames and decrypts downloaded media', async 
   };
   assert.deepEqual(incoming(mixedFrame, 'owner'), {
     id: 'm-mix',
+    verifiedAudience: { sender: 'owner', kind: 'private' },
     chat: 'owner',
     text: '看下截图',
     remoteImages: [{ kind: 'image', url: 'https://wecom.example/media/2' }],
@@ -149,6 +151,7 @@ test('parses WeCom image and mixed frames and decrypts downloaded media', async 
   };
   assert.deepEqual(incoming(fileAndQuoteFrame, 'owner'), {
     id: 'm-quote',
+    verifiedAudience: { sender: 'owner', kind: 'private' },
     chat: 'owner',
     text: '',
     remoteImages: [
@@ -461,11 +464,8 @@ printf '%s\\n' '{"type":"result","session_id":"test","result":"LOCAL_REPLY"}'
 `, { mode: 0o700 });
     const env = { ...process.env, RIG_HOME: state, PATH: `${bin}:${process.env.PATH}` };
     const rig = (args, input) => spawnSync(process.execPath, ['dist/cli.js', ...args], { env, input, encoding: 'utf8', timeout: 10000 });
-    const defaultStart = rig(['start'], 'PRIVATE_CHAT_MESSAGE\n');
-    assert.equal(defaultStart.status, 0, defaultStart.stderr);
-    assert.match(defaultStart.stdout, /无法查询 Docker，仍可对话/);
-    assert.doesNotMatch(defaultStart.stdout, /正在检查沙盒配置|沙盒准备失败/);
-    const started = rig(['start', '--prepare'], 'PRIVATE_CHAT_MESSAGE\n');
+    const started = rig(['start'], 'PRIVATE_CHAT_MESSAGE\n');
+    assert.match(started.stdout, /正在检查沙盒配置/);
     assert.equal(started.status, 0, started.stderr);
     const {version} = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
     assert.ok(started.stdout.includes(`Rig ${version} · 当前工作区 demo`));

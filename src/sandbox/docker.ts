@@ -1,3 +1,5 @@
+import { credentialMounts } from '../core/git-credential.js';
+import { syncGitIdentity } from './git-identity.js';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -9,6 +11,7 @@ import { config, effectivePreviewPort, type Config } from '../core/config.js';
 import { anySignal } from '../core/signal.js';
 import {
   active,
+  agentHomeDir,
   assertUnprotected,
   codeRoot,
   confined,
@@ -116,17 +119,26 @@ export async function prepare(ws: Workspace, options: PrepareOptions = {}) {
   const name = container(ws);
   const policy = await nativePolicy(ws, settings);
   const existing = await inspectEnvironmentObject(['inspect', '-f', '{{json .Mounts}}', name]);
+  const gitMounts = await credentialMounts(ws.name);
   if (existing) {
-    const mounts = JSON.parse(existing) as { Source: string; Destination: string }[];
+    const mounts = JSON.parse(existing) as { Source: string; Destination: string; RW?: boolean }[];
+    const currentGit = mounts.filter(m => m.Destination.startsWith('/run/rig-git/'));
+    if (currentGit.length !== gitMounts.length || gitMounts.some(g => !currentGit.some(m => m.Source === g.source && m.Destination === g.target && m.RW === false))) {
+      throw new EnvironmentMismatch('Git 凭证挂载已变化，请停止并重建工作区沙盒');
+    }
     if (mounts.find(mount => mount.Destination === '/workspace')?.Source !== source) {
       throw new Error('已有开发容器使用旧挂载，请先停止并重建容器');
+    }
+    const actualAgentHome = mounts.find(mount => mount.Destination === '/rig-agent')?.Source;
+    if (actualAgentHome !== agentHomeDir(ws)) {
+      throw new EnvironmentMismatch(`开发容器的 Agent 状态目录不匹配：实际 ${actualAgentHome ?? '未挂载'}，预期 ${agentHomeDir(ws)}。请运行 rig workspace stop ${ws.name}，再运行 rig workspace recreate ${ws.name}。`);
     }
     const containerImage = await inspectEnvironmentObject(['inspect', '-f', '{{.Image}}', name]);
     if (!containerImage) throw new Error('容器已变化，请重试');
     await assertCurrentImage(ws, containerImage, detail);
     await assertNativePolicy(ws, name, policy);
     await assertPortBindings(name, ports);
-    await mkdir(join(stateDir(ws), 'agent-home'), { recursive: true, mode: 0o700 });
+    await syncGitIdentity(ws, settings);
     await ensureMavenSettings(ws, await detectMirrors(signal));
     phase?.('正在检查或启动已有开发容器');
     if (!(await running(ws))) await execute('docker', ['start', name], { signal });
@@ -139,7 +151,7 @@ export async function prepare(ws: Workspace, options: PrepareOptions = {}) {
   }
   phase?.('正在创建并启动开发容器');
   signal?.throwIfAborted();
-  await mkdir(join(stateDir(ws), 'agent-home'), { recursive: true, mode: 0o700 });
+  await syncGitIdentity(ws, settings);
   const mirrors = await detectMirrors(signal);
   await ensureMavenSettings(ws, mirrors);
   await execute('docker', ['run', '-d', '--name', name, '--init', '--add-host', 'host.docker.internal:host-gateway',
@@ -148,7 +160,8 @@ export async function prepare(ws: Workspace, options: PrepareOptions = {}) {
     ...ports.flatMap(item => ['-p', `127.0.0.1:${item.host}:${item.container}`]),
     '--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
     '--mount', `type=bind,source=${source},target=/workspace`,
-    '--mount', `type=bind,source=${join(stateDir(ws), 'agent-home')},target=/rig-agent`,
+    '--mount', `type=bind,source=${agentHomeDir(ws)},target=/rig-agent`,
+    ...gitMounts.flatMap(m => ['--mount', `type=bind,source=${m.source},target=${m.target},readonly`]),
     '-e', 'HOME=/rig-agent', '--workdir', '/workspace', '--entrypoint', 'sleep', image(ws), 'infinity'], { signal });
 }
 
@@ -288,7 +301,7 @@ export async function ensureMavenSettings(ws: Workspace, mirrors: MirrorDecision
     ? mirrors.mavenCentralMirror
     : mirrors.mavenCentralMirror ? 'https://maven.aliyun.com/repository/public' : undefined;
   if (!mavenUrl) return;
-  const m2Dir = join(stateDir(ws), 'agent-home', '.m2');
+  const m2Dir = join(agentHomeDir(ws), '.m2');
   await mkdir(m2Dir, { recursive: true, mode: 0o700 });
   const settingsXml = [
     '<settings>',

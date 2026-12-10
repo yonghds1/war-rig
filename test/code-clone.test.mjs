@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { cloneCodeRepo, ensureMavenSettings, inspectCodeDir, prepareBuildDockerfile, workspaceProgress } from '../dist/sandbox/index.js';
+import { cloneCodeRepo, ensureMavenSettings, inspectCodeDir, prepareBuildDockerfile } from '../dist/sandbox/index.js';
 import { Runtime } from '../dist/runtime/index.js';
 
 test('inspectCodeDir distinguishes missing, empty, and populated code directories', async () => {
@@ -162,6 +162,11 @@ test('rig start checks workspace code directory on launch and prompts for git re
   try {
     await mkdir(root);
     await mkdir(state);
+    const bin = join(base, 'bin');
+    await mkdir(bin);
+    await writeFile(join(bin, 'claude'), '#!/bin/sh\ncat >/dev/null\nexit 1\n', { mode: 0o700 });
+    await writeFile(join(bin, 'docker'), '#!/bin/sh\nif [ "$1" = image ]; then echo "test: image inspection disabled" >&2; exit 1; fi\necho "Error: No such container: rig-demo" >&2\nexit 1\n', { mode: 0o700 });
+    const env = { ...process.env, RIG_HOME: state, PATH: `${bin}:${process.env.PATH}` };
     await writeFile(join(state, 'config.json'), JSON.stringify({
       main: 'claude',
       current: 'demo',
@@ -169,7 +174,7 @@ test('rig start checks workspace code directory on launch and prompts for git re
       workspaces: { demo: root },
     }));
     const res = spawnSync(process.execPath, ['dist/cli.js', 'start'], {
-      env: { ...process.env, RIG_HOME: state },
+      env,
       input: '',
       encoding: 'utf8',
       timeout: 10000,
@@ -179,28 +184,26 @@ test('rig start checks workspace code directory on launch and prompts for git re
     assert.match(res.stdout, /Git 仓库地址/);
 
     const prepareRes = spawnSync(process.execPath, ['dist/cli.js', 'start', '--prepare'], {
-      env: { ...process.env, RIG_HOME: state },
+      env,
       input: '',
       encoding: 'utf8',
       timeout: 10000,
     });
-    assert.equal(prepareRes.status, 0);
-    assert.match(prepareRes.stdout, /尚未包含项目源码/);
-    assert.match(prepareRes.stdout, /Git 仓库地址/);
+    assert.equal(prepareRes.status, 1);
+    assert.match(prepareRes.stderr, /不支持参数 "--prepare"/);
 
     await mkdir(join(root, 'code', 'lcp4'), { recursive: true });
-    assert.equal((await workspaceProgress({ name: 'demo', root })).stage, 'need_sandbox_draft');
     const needDraftStart = spawnSync(process.execPath, ['dist/cli.js', 'start'], {
-      env: { ...process.env, RIG_HOME: state },
+      env,
       input: '',
       encoding: 'utf8',
       timeout: 10000,
     });
     assert.equal(needDraftStart.status, 0);
-    assert.match(needDraftStart.stdout, /已有源码（lcp4），尚未配置开发沙盒/);
+    assert.match(needDraftStart.stdout, /已有源码（lcp4），正在自动分析并生成沙盒配置/);
 
     const quickCommands = spawnSync(process.execPath, ['dist/cli.js', 'start'], {
-      env: { ...process.env, RIG_HOME: state },
+      env,
       input: '/help\n/status\n!echo RIG_SHELL_OK\n',
       encoding: 'utf8',
       timeout: 10000,
@@ -213,9 +216,8 @@ test('rig start checks workspace code directory on launch and prompts for git re
     await mkdir(join(root, '.rig', 'sandbox'), { recursive: true });
     await writeFile(join(root, '.rig', 'sandbox', 'Dockerfile'), 'FROM alpine:3\n');
     await writeFile(join(root, '.rig', 'sandbox', 'sandbox.json'), JSON.stringify({ version: 1, dockerfile: '.rig/sandbox/Dockerfile' }));
-    assert.equal((await workspaceProgress({ name: 'demo', root })).stage, 'draft_pending_activate');
     const pendingActivateStart = spawnSync(process.execPath, ['dist/cli.js', 'start'], {
-      env: { ...process.env, RIG_HOME: state },
+      env,
       input: '',
       encoding: 'utf8',
       timeout: 10000,
@@ -281,7 +283,7 @@ const fs = require('node:fs');
   }
 });
 
-test('rig start defaults workspaceCodexDockerBoundary to true for codex without overriding explicit false', async () => {
+test('rig start preserves existing Codex boundary settings across startup', async () => {
   const base = await mkdtemp(join(tmpdir(), 'rig-codex-default-docker-'));
   const root = join(base, 'ws');
   const state = join(base, 'state');
@@ -303,7 +305,7 @@ test('rig start defaults workspaceCodexDockerBoundary to true for codex without 
     });
     assert.equal(res.status, 0);
     const updated = JSON.parse(await readFile(configPath, 'utf8'));
-    assert.equal(updated.workspaceCodexDockerBoundary?.demo, true);
+    assert.equal(updated.workspaceCodexDockerBoundary?.demo, undefined);
 
     await writeFile(configPath, JSON.stringify({
       ...updated,
@@ -412,7 +414,7 @@ const fs = require('node:fs');
     await writeFile(join(bin, 'docker'), `#!/usr/bin/env node
 const args = process.argv.slice(2);
 if (args[0] === 'inspect' && args[2] === '{{json .Mounts}}') {
-  console.log(JSON.stringify([{ Source: ${JSON.stringify(join(root, 'code'))}, Destination: '/workspace' }]));
+  console.log(JSON.stringify([{ Source: ${JSON.stringify(join(root, 'code'))}, Destination: '/workspace' }, { Source: require('node:path').join(process.env.RIG_HOME, 'workspaces', args[3].slice(4), 'agent-home'), Destination: '/rig-agent' }]));
 } else if (args[0] === 'inspect' && args[2]?.includes('.Image')) {
   console.log('fixture-image');
 } else if (args[0] === 'inspect' && args[2]?.includes('PortBindings')) {
@@ -428,7 +430,7 @@ if (args[0] === 'inspect' && args[2] === '{{json .Mounts}}') {
 }
 `, { mode: 0o700 });
     const appStart = spawnSync(process.execPath, ['dist/cli.js', 'workspace', 'app-start'], {
-      env: { ...process.env, RIG_HOME: state, PATH: `${bin}:${origPath}` },
+      env: { ...process.env, RIG_HOME: state, RIG_SKIP_MIRROR_PROBE: '1', PATH: `${bin}:${origPath}` },
       encoding: 'utf8',
       timeout: 10000,
     });
@@ -474,7 +476,7 @@ test('dispatch followUp wakes main agent after taskNotice completion to continue
     await writeFile(join(bin, 'docker'), `#!/usr/bin/env node
 const args = process.argv.slice(2);
 if (args[0] === 'inspect' && args[2] === '{{json .Mounts}}') {
-  console.log(JSON.stringify([{ Source: ${JSON.stringify(join(root, 'code'))}, Destination: '/workspace' }]));
+  console.log(JSON.stringify([{ Source: ${JSON.stringify(join(root, 'code'))}, Destination: '/workspace' }, { Source: require('node:path').join(process.env.RIG_HOME, 'workspaces', args[3].slice(4), 'agent-home'), Destination: '/rig-agent' }]));
 } else if (args[0] === 'inspect' && args[2]?.includes('.Image')) {
   console.log('fixture-image');
 } else if (args[0] === 'inspect' && args[2]?.includes('State.Running')) {

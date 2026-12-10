@@ -290,8 +290,10 @@ test('start uses a custom channel config, target and outbox, and drops unsupport
       const originalClose = Runtime.prototype.close;
       Runtime.prototype.receive = async function(message) {
         received.push(message);
-        await this.send(message.chat, 'text reply', { images: ['/unused/image.png'] });
-        await this.taskNotice(message.chat, 'task notice');
+        await this.send(message.chat, 'text reply', { images: ['/unused/image.png'], channelId: message.channelId });
+        await this.notice(message.chat, 'task notice', message.channelId);
+        await this.speak('local-background', 'local reply');
+        await this.notice('local-background', 'local task result');
         setTimeout(() => process.emit('SIGTERM'), 100);
       };
       Runtime.prototype.idle = async function() {};
@@ -306,7 +308,7 @@ test('start uses a custom channel config, target and outbox, and drops unsupport
         const reply = calls.find(call => call.text === 'text reply');
         assert.equal(reply.chat, 'reply-target');
         assert.equal(reply.options, undefined);
-        assert.ok(calls.some(call => call.chat === 'startup-target' && call.text.startsWith('[demo]')));
+        assert.ok(calls.every(call => call.chat === 'reply-target'));
         assert.ok(calls.some(call => call.chat === 'reply-target' && call.text === 'task notice'));
         assert.deepEqual(await readdir(join(process.env.RIG_HOME, 'outbox', 'custom-account')), []);
       } finally {

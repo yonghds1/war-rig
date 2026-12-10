@@ -1,3 +1,6 @@
+import { readAppSnapshot, appSnapshotFields } from '../sandbox/app-status.js';
+import { attachTerminal, parseShellArgs } from '../sandbox/terminal.js';
+import { gitIdentityStatus } from '../sandbox/git-identity.js';
 import { unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { codexConnection, effectivePreviewPort, home, parsePreviewPort, save, workspace, type Config } from '../core/config.js';
@@ -24,6 +27,11 @@ import { addWorkspace } from './init-setup.js';
 
 export async function handleWorkspace(args: string[], settings: Config): Promise<boolean> {
   const [, action, name, path] = args;
+  if (action === 'shell') {
+    const parsed = parseShellArgs(args.slice(2));
+    process.exitCode = await attachTerminal(workspace(settings, parsed.name), parsed.options);
+    return true;
+  }
   if (action === 'add' && name && path) {
     await addWorkspace(settings, name, path);
     return true;
@@ -132,8 +140,12 @@ export async function handleWorkspace(args: string[], settings: Config): Promise
       await checkAgents(ws, settings.agents);
       return true;
     }
-    case 'doctor': await checkAgents(ws, settings.agents, console.log, undefined, { tools: args.slice(2).includes('--tools') }); return true;
+    case 'doctor':
+      await checkAgents(ws, settings.agents, console.log, undefined, { tools: args.slice(2).includes('--tools') });
+      console.log(`Git 身份 · ${await gitIdentityStatus(ws, settings)}`);
+      return true;
     case 'status': {
+      for (const [label, value] of appSnapshotFields(await readAppSnapshot(ws))) console.log(`${label} ${value}`);
       const readiness = await sandboxReadiness(ws);
       console.log(`开发容器 ${readiness.state === 'docker_unavailable' ? '状态未知（无法查询 Docker）' : readiness.state === 'not_running' ? '未运行' : '运行中'}`);
       if (readiness.reason) console.log(readiness.reason);
@@ -150,10 +162,10 @@ export async function handleWorkspace(args: string[], settings: Config): Promise
     case 'stop': await app(ws, 'stop').catch(() => {}); if (await running(ws)) await execute('docker', ['stop', container(ws)]); return true;
     case 'recreate': await recreateContainer(ws); return true;
     case 'session-reset': {
-      await unlink(join(stateDir(ws), 'session.json')).catch(error => {
+      for (const file of ['session-local.json', 'session.json']) await unlink(join(stateDir(ws), file)).catch(error => {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       });
-      console.log(`已重置工作区 ${ws.name} 的主会话上下文，下次对话将重新开启会话`);
+      console.log(`已重置工作区 ${ws.name} 的本地主会话上下文，下次对话将重新开启会话`);
       return true;
     }
     case 'rebuild':

@@ -5,7 +5,7 @@ import { pairWeCom } from './setup.js';
 
 export type WeComConfig = { botId: string; user: string; chat?: string; secret?: string };
 
-export const wecomChannel: ChannelPlugin<WeComConfig> = {
+export const wecomChannel = {
   apiVersion: CHANNEL_API_VERSION,
   id: 'wecom',
   label: '企微',
@@ -34,10 +34,10 @@ export const wecomChannel: ChannelPlugin<WeComConfig> = {
       ? { ok: true, message: '已配置，运行 rig start 检查连接' }
       : { ok: false, message: '缺少 Bot ID、接收用户或 Secret，请运行 rig channel setup wecom，或配置 RIG_WECOM_SECRET' };
   },
-  connect(channelConfig, handlers) {
+  connect(channelConfig, handlers, diagnostic?: (text: string) => void) {
     const secret = process.env.RIG_WECOM_SECRET || channelConfig?.secret;
     if (!this.isConfigured(channelConfig) || !secret) return undefined;
-    const client = new WeCom();
+    const client = new WeCom(undefined, diagnostic);
     const done = client.run(
       channelConfig.botId,
       secret,
@@ -48,4 +48,4 @@ export const wecomChannel: ChannelPlugin<WeComConfig> = {
     );
     return { connection: client, done };
   },
-};
+} satisfies ChannelPlugin<WeComConfig>;
