@@ -485,6 +485,8 @@ if (args[0] === 'inspect' && args[2] === '{{json .Mounts}}') {
   console.log('fixture-id');
 } else if (args[0] === 'image') {
   console.log(JSON.stringify([{ Id: 'fixture-image', Config: { Labels: {} } }]));
+} else if (args[0] === 'exec' && !args.includes('-i')) {
+  process.exit(0);
 } else if (args[0] === 'exec') {
   let body = '';
   process.stdin.on('data', chunk => body += chunk);

@@ -39,6 +39,7 @@ export interface Config {
   agents: Provider[];
   main?: Provider;
   models?: Partial<Record<Provider, Record<string, string>>>;
+  lanes?: Partial<Record<'main' | 'child', { provider: Provider; model: string | null } | null>>;
   defaultModels?: Partial<Record<Provider, string>>;
   roleModels?: Record<string, { provider: Provider; alias: string }>;
   mainVerified?: Provider[];
@@ -101,6 +102,25 @@ export function effectivePreviewPort(settings: Config, wsName = settings.current
   return settings.previewPort ?? DEFAULT_PREVIEW_PORT;
 }
 export const config = () => read<Config>(join(home, 'config.json'), { agents: [], workspaces: {} });
+let modelLaneWrite: Promise<unknown> = Promise.resolve();
+export function updateModelLane(
+  lane: 'main' | 'child',
+  binding: { provider: Provider; model: string | null } | null | undefined,
+  fallback: Config,
+) {
+  const write = modelLaneWrite.catch(() => {}).then(async () => {
+    const settings = await read<Config>(join(home, 'config.json'), fallback);
+    const lanes = { ...settings.lanes };
+    if (binding === undefined) delete lanes[lane];
+    else lanes[lane] = binding;
+    if (Object.keys(lanes).length) settings.lanes = lanes;
+    else delete settings.lanes;
+    await save(home, 'config.json', settings);
+    return settings;
+  });
+  modelLaneWrite = write;
+  return write;
+}
 export function workspace(settings: Config, name = settings.current) {
   if (!name || !Object.hasOwn(settings.workspaces, name)) throw new Error('请选择已登记的工作区');
   return { name, root: settings.workspaces[name] };

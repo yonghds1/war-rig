@@ -41,7 +41,7 @@ def clipboard(text):
 try:
     if sidebar:
         until('WAR RIG', 'Agent')
-        keys(b'\x1b[<0;75;9M\x1b[<32;108;11M\x1b[<0;108;11m\x1b[99;6u')
+        keys(b'\x1b[<0;83;13M\x1b[<32;108;13M\x1b[<0;108;13m\x1b[99;6u')
         until(clipboard(summary))
         size(26, 125)
         p.send_signal(signal.SIGWINCH)
@@ -49,7 +49,7 @@ try:
         keys(b'\x1b[99;6u')
         until(clipboard(summary))
         keys(b'\x0b' + '复制沙盒状态'.encode() + b'\r')
-        until(clipboard(summary))
+        until(clipboard(sandbox))
     else:
         until('WAR RIG')
         keys('保留草稿')

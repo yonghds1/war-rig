@@ -6,6 +6,7 @@ const commands = [
   ['/ws', '切换工作区的简写'],
   ['/image', '附带图片（填写路径）'],
   ['/help', '查看帮助'],
+  ['/tasks', '查看和操作子任务'],
 ] as const;
 
 export function slashSuggestions(draft: string, cursor: number) {

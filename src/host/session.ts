@@ -64,6 +64,10 @@ export function createHost(deps: HostDeps): HostSetup {
         deps.record(text);
         deps.bus.emit({ kind: 'progress', text, scope: 'sandbox', workspace: deps.ws.name });
       },
+      notice: text => {
+        deps.record(text);
+        deps.bus.emit({ kind: 'progress', text, workspace: deps.ws.name });
+      },
       detail: text => {
         deps.record(`[沙盒] ${text}`);
         deps.bus.emit({ kind: 'progress', text: `[沙盒] ${text}`, scope: 'sandbox', workspace: deps.ws.name });

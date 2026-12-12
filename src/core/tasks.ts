@@ -8,6 +8,8 @@ export type TaskRecord = {
   timeoutMinutes?: number; deadlineAt?: number; providerSessionId?: string;
   requestedModel?: string; reportedModel?: string;
   summary?: string; role?: string; startedAt?: number; lastEventAt?: number;
+  attempt?: number;
+  inputs?: { id: string; text: string; state: string }[];
   parentTaskId?: string;
   localSession?: string; status: string; updatedAt: string; result?: string; refresh?: string;
 };

@@ -8,6 +8,8 @@ export type StartupDeps = {
   runtime: Runtime;
   // 阶段进度：调用方负责加 `[沙盒]` 前缀与日志记录。
   progress: (text: string) => void;
+  // 非状态栏提示（如缺少源码引导），在 TUI 中进入主时间线而非覆盖右侧沙盒状态。
+  notice?: (text: string) => void;
   // 启动内部细节（Docker 构建等），保持与重构前一致的 `[沙盒]` 输出。
   detail: (text: string) => void;
   failure: (diagnostic: string) => void;
@@ -16,7 +18,7 @@ export type StartupDeps = {
 
 // 启动阶段只驱动 Runtime 准备流程，展示交给调用方，便于 Console/TUI 复用。
 export function runStartup(deps: StartupDeps): Promise<void> {
-  const { ws, runtime, progress, detail, failure, aborted } = deps;
+  const { ws, runtime, progress, notice = progress, detail, failure, aborted } = deps;
   let lastStage = '';
 
   const report = (text: string) => { lastStage = text; progress(text); };
@@ -24,7 +26,7 @@ export function runStartup(deps: StartupDeps): Promise<void> {
   return (async () => {
     const wp = await workspaceProgress(ws);
     if (aborted()) return;
-    if (wp.stage === 'need_code' && !wp.hasActiveSandbox) { report(EMPTY_CODE_HINT); return; }
+    if (wp.stage === 'need_code' && !wp.hasActiveSandbox) { notice(EMPTY_CODE_HINT); return; }
     if (wp.stage === 'need_sandbox_draft') {
       report(`已有源码（${wp.codeDirs.join(', ')}），正在自动分析并生成沙盒配置`);
       await runtime.planSandbox(ws, 'local', false, true);

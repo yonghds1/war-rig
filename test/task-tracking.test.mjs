@@ -36,7 +36,7 @@ test('TUI task activity is visible, scoped and details expose task purpose', () 
 
 test('targeted task stop cannot abort a different workspace or replaced task',()=>{
  const controller=new AbortController();
- const fake={executions:new Map([['1',{ws:{name:'a'},id:'1',status:'running',controller}]])};
+ const fake={publish(){},executions:new Map([['1',{ws:{name:'a'},id:'1',status:'running',controller}]])};
  assert.equal(Runtime.prototype.stopTask.call(fake,'b','1'),false);
  assert.equal(Runtime.prototype.stopTask.call(fake,'a','2'),false);
  assert.equal(controller.signal.aborted,false);
@@ -54,8 +54,9 @@ test('task browser supports selection, scrolling and layered Escape without stop
  assert.match(ui.taskBrowser.rows(ui.tracking.list('a'),80,100).join('\n'),/output marker/);
  ui.key('',{name:'pagedown'});assert.ok(ui.taskBrowser.offset>0);
  ui.insert('must not edit');assert.equal(ui.draft,'keep draft');
- ui.key('',{name:'escape'});assert.equal(ui.taskBrowser,undefined);assert.equal(ui.taskFocus,'1');
- ui.key('',{name:'escape'});assert.equal(ui.taskFocus,undefined);assert.equal(stops,0);
+ ui.key('',{name:'escape'});assert.equal(ui.taskBrowser.taskId,undefined);
+ ui.key('',{name:'escape'});assert.equal(ui.taskBrowser,undefined);assert.equal(ui.taskFocus,undefined);
+ assert.equal(ui.taskFocus,undefined);assert.equal(stops,0);
  ui.key('',{name:'up'});ui.insert(' pasted');assert.equal(ui.taskFocus,undefined);assert.equal(ui.draft,' pastedkeep draft');
  ui.key('',{name:'f3'});assert.equal(ui.taskBrowser,undefined);
 });
@@ -139,6 +140,7 @@ test('task detail selection copies across soft wraps through the shared clipboar
  ui.key('',{name:'c',ctrl:true,shift:true});ui.key('',{name:'y',ctrl:true});
  assert.deepEqual(copies,['abcdefghijklmno','abcdefghijklmno']);
  ui.key('',{name:'escape'});assert.equal(ui.taskBrowser.selectedText(),'');
+ ui.key('',{name:'escape'});assert.equal(ui.taskBrowser.taskId,undefined);
  ui.key('',{name:'escape'});assert.equal(ui.taskBrowser,undefined);
 });
 
@@ -157,18 +159,23 @@ test('detail selection survives activity updates and clears when selected output
  assert.equal(browser.selectedText(),'');
 });
 
-test('task input is scoped to the original local session and only queues once',()=>{
+test('task inputs enforce ownership, queue multiple messages and allow withdrawal',async()=>{
  const execution={id:'one',ws:{name:'a'},chat:'chat',localSession:'local',status:'running',controller:new AbortController()};
- const runtime={executions:new Map([['one',execution]]),localScope:()=> 'local'};
+ const runtime={executions:new Map([['one',execution]]),localScope:()=> 'local',publishTaskInputs(){}};
  const queue=(...args)=>Runtime.prototype.queueTaskInput.call(runtime,...args);
- assert.throws(()=>queue('b','one','chat','text'),/仅可/);
- assert.throws(()=>queue('a','one','other','text'),/仅可/);
- assert.throws(()=>queue('a','one','chat','text','other-session'),/仅可/);
- queue('a','one','chat',' extra ');
- assert.equal(execution.pendingInput,'extra');
- assert.throws(()=>queue('a','one','chat','more'),/已有/);
+ await assert.rejects(()=>queue('b','one','chat','text'),/仅可/);
+ await assert.rejects(()=>queue('a','one','other','text'),/仅可/);
+ await assert.rejects(()=>queue('a','one','chat','text','other-session'),/仅可/);
+ await queue('a','one','chat',' extra ');
+ assert.equal(execution.inputs[0].text,'extra');
+ await queue('a','one','chat','more');
+ assert.equal(execution.inputs.length,2);
+ await Runtime.prototype.withdrawTaskInput.call(runtime,'a','one','chat',execution.inputs[0].id);
+ assert.equal(execution.inputs[0].state,'withdrawn');
+ execution.inputs[1].state='delivering';
+ await assert.rejects(()=>Runtime.prototype.withdrawTaskInput.call(runtime,'a','one','chat',execution.inputs[1].id),/已开始/);
  execution.status='finishing';
- assert.throws(()=>queue('a','one','chat','more'),/仅可/);
+ await assert.rejects(()=>queue('a','one','chat','more'),/仅可/);
 });
 
 test('task controls enforce ownership and preserve resume/fork identity', async () => {
@@ -213,4 +220,38 @@ test('main timeline task card bounds activity without mutating detail history', 
  assert.match(rows.at(-1),/^✗/);
  assert.equal(activities.length,11);
  assert.match(toolActivityLabel('dispatch','running'),/^▶/);
+});
+
+test('task detail actions send to selected task without changing main draft',()=>{
+ const ui=new TuiUi({workspace:'a',workspaces:[],localChat:'local',agent:'codex',channel:'',onOutput(){}});
+ const sent=[];ui.actions={attachments:()=>0,appendTask:async(...args)=>sent.push(args)};ui.draft='main draft';
+ ui.render({kind:'task.state',workspace:'a',taskId:'one',status:'running',summary:'target'});
+ ui.openTasks();ui.key('',{name:'return'});ui.key('',{name:'return'});
+ const action=ui.menu.commands.find(item=>item.label.startsWith('发消息'));action.run();
+ ui.menu.submit('extra');assert.deepEqual(sent,[['a','one','extra']]);assert.equal(ui.draft,'main draft');
+});
+
+test('paused task accepts running events when resumed',()=>{
+ const tracking=new TaskTracking();
+ tracking.update({workspace:'a',taskId:'one',status:'paused'});
+ assert.equal(tracking.update({workspace:'a',taskId:'one',status:'running'}).status,'running');
+});
+
+test('terminal LF Enter opens task actions and typed menu filtering reaches message composer', async()=>{
+ const {terminalInput}=await import('../dist/ui/tui/input.js');
+ const ui=new TuiUi({workspace:'a',workspaces:[],localChat:'local',agent:'codex',channel:'',onOutput(){}});
+ const sent=[];ui.actions={attachments:()=>0,appendTask:async(...args)=>sent.push(args)};
+ ui.render({kind:'task.state',workspace:'a',taskId:'one',status:'running',output:'live preview content'});
+ ui.openTasks();
+ const input=terminalInput((text,key)=>ui.key(text,key),text=>ui.insert(text));
+ input.data('\n');
+ assert.equal(ui.taskBrowser.taskId,'one');
+ assert.match(ui.taskBrowser.rows(ui.tracking.list('a'),80,40).join('\n'),/live preview content/);
+ input.data('\n');assert.equal(ui.menu.title,'子任务操作');
+ input.data('发消息');assert.equal(ui.menu.query,'发消息');
+ input.data('\n');assert.ok(ui.menu.submit);
+ input.data('追加测试内容');input.data('\n');
+ assert.deepEqual(sent,[['a','one','追加测试内容']]);
+ assert.equal(ui.menu,undefined);assert.equal(ui.taskBrowser.taskId,'one');
+ input.close();
 });

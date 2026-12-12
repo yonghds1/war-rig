@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory(prefix='rig-tui-') as root:
     def expect(data,text):
         assert text.encode() in data, (text,data[-2500:])
     try:
-        out=read(1.5); expect(out,'\x1b[?1049h'); expect(out,'\x1b[?1002h'); expect(out,'WAR RIG'); expect(out,'工作区'); expect(out,'CLI 默认模型'); expect(out,'沙盒准备失败')
+        out=read(1.5); expect(out,'\x1b[?1049h'); expect(out,'\x1b[?1002h'); expect(out,'WAR RIG'); expect(out,'工作区'); expect(out,'CLI 默认模型'); expect(out,'Docker 状态不可读')
         for removed in ('发给 Furiosa', '输入任务', 'PgUp/PgDn 阅读', '╭', '╰', '┌', '└', '沙盒进度', 'Enter 发送', 'Ctrl+J 换行', 'Ctrl+V/P 图片'):
             assert removed.encode() not in out
         expect(out,'\x1b[25;5H\x1b[?25h')  # One text row with unchanged vertical padding.

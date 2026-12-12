@@ -6,6 +6,7 @@ import { TaskTracking, taskModelLabel, taskStatus, duration } from '../../host/t
 import { toolbar } from './toolbar.js';
 import { statusFooter } from './footer.js';
 import { appSnapshotFields, type AppSnapshot } from '../../sandbox/app-status.js';
+import { projectStatusLabel, type ProjectSnapshot } from '../../sandbox/project-status.js';
 import { SandboxTerminalView } from './sandbox-terminal.js';
 import type { Workspace } from '../../sandbox/types.js';
 import { defaultTheme, terminalStyle, type CellStyle, type TuiTheme } from './theme.js';
@@ -20,8 +21,10 @@ import { ReplyReveal } from './reveal.js';
 import { copyText, pasteText } from './clipboard.js';
 
 type Options = { model?: string; directories?: Record<string, string>; theme?: TuiTheme; workspace: string; localChat: string; workspaces: string[]; agent: string; channel: string; onOutput: () => void };
-type Actions = { controlTask?: (action: 'pause' | 'resume' | 'fork', workspace: string, taskId: string) => Promise<void>; stopTask?: (workspace: string, taskId: string) => boolean; retrieve?: () => Promise<void>; currentWorkspace?: () => Workspace; send: (text: string) => void; interrupt?: () => void; quit: () => void; image: () => void; paste?: () => void; attachments: () => number; removeImage: () => void; error: (error: unknown) => void };
+type Actions = { appendTask?: (workspace: string, taskId: string, text: string) => Promise<unknown>; withdrawTask?: (workspace: string, taskId: string, inputId: string) => Promise<unknown>; forceStopTask?: (workspace: string, taskId: string) => Promise<void>; controlTask?: (action: 'pause' | 'resume' | 'fork', workspace: string, taskId: string) => Promise<void>; stopTask?: (workspace: string, taskId: string) => boolean; retrieve?: () => Promise<void>; currentWorkspace?: () => Workspace; send: (text: string) => void; interrupt?: () => void; quit: () => void; image: () => void; paste?: () => void; attachments: () => number; removeImage: () => void; error: (error: unknown) => void };
 type Command = { label: string; run: () => void };
+export type PickerGroup = { label: string; commands: Command[] };
+type PickerEntry = { command?: Command; heading?: string };
 
 export class TuiUi {
   private readonly timeline = new Timeline();
@@ -130,14 +133,14 @@ export class TuiUi {
   }
 
   private pointer(event: Pointer) {
-    if (this.taskBrowser) {
+    if (this.taskBrowser && !this.menu) {
       if (this.mouse) { if (!event.release && event.button === 0) this.copyFeedback = ''; const { width, height } = this.layout(); this.taskBrowser.pointer(event, this.tracking.list(this.workspace), width, Math.max(1, height - 5)); this.schedule(); }
       return;
     }
     if (!event.release && event.y === 0 && event.button === 0) {
       const tab = toolbar(this.terminalPage, this.terminalUnread).tabs.find(tab => event.x >= tab.x && event.x < tab.x + tab.width);
       if (tab?.page === 'terminal') this.openShell();
-      else if (tab?.page === 'chat') { this.terminalPage = false; this.terminalUnread = false; this.schedule(); }
+      else if (tab?.page === 'chat') { this.terminalPage = false; this.terminalUnread = false; void this.refreshSandboxStatus(); this.schedule(); }
       return;
     }
     if (this.terminalPage) return;
@@ -210,7 +213,7 @@ export class TuiUi {
     }
     this.schedule();
   }
-  private menu?: { query: string; selected: number; commands: Command[]; title?: string; modelPanel?: { hint?: string }; cancel?: () => void; submit?: (value: string) => void };
+  private menu?: { query: string; selected: number; commands: Command[]; groups?: PickerGroup[]; title?: string; modelPanel?: { hint?: string }; cancel?: () => void; submit?: (value: string) => void };
   private screen?: InstanceType<typeof termkit.ScreenBuffer>;
   private timer?: ReturnType<typeof setTimeout>;
   private restore?: () => void;
@@ -219,12 +222,16 @@ export class TuiUi {
   private channel = '未连接';
   private sandbox = '待检查';
   private appSnapshots = new Map<string, AppSnapshot>();
+  private projectSnapshots = new Map<string, ProjectSnapshot>();
   private task?: { id: string; text: string };
   private taskBrowser?: TaskBrowser;
   private taskFocus?: string;
   private tracking = new TaskTracking();
   private activityTimer?: ReturnType<typeof setInterval>;
+  private statusTimer?: ReturnType<typeof setInterval>;
   private taskStates = new Map<string, string>();
+  private statusRequest = 0;
+  private sandboxStatusReader?: (workspace: string) => Promise<string>;
 
   constructor(private options: Options) { this.workspace = options.workspace; }
 
@@ -258,11 +265,15 @@ export class TuiUi {
     stdin.resume();
     this.activityTimer = setInterval(() => { if (this.tracking.active(this.workspace).length && !this.terminalPage) this.schedule(); }, 1000);
     this.activityTimer.unref();
+    if (!this.statusRequest) void this.refreshSandboxStatus();
+    this.statusTimer = setInterval(() => { if (this.isSidebarVisible()) void this.refreshSandboxStatus(); }, 15_000);
+    this.statusTimer.unref();
     this.draw();
   }
 
   close() {
     clearInterval(this.activityTimer);
+    clearInterval(this.statusTimer);
     this.reveals.clear();
     this.summaries.clear();
     clearTimeout(this.timer);
@@ -274,13 +285,42 @@ export class TuiUi {
     restore?.();
   }
 
+  isSidebarVisible() {
+    return !this.terminalPage && !this.taskBrowser && this.layout().side > 0;
+  }
+
   showStatus(fields: [string, string][], workspace: string) {
     const sandbox = fields.find(([label]) => label === '沙盒')?.[1];
-    if (sandbox && workspace === this.workspace) this.sandbox = sandbox;
+    if (sandbox && workspace === this.workspace) {
+      this.statusRequest++;
+      this.sandbox = sandbox;
+    }
     this.append('查看状态', fields.map(([label, value]) => `${label}  ${value}`).join('\n'));
   }
 
   refresh() { this.schedule(); }
+
+  setSandboxStatusReader(reader: (workspace: string) => Promise<string>) {
+    this.sandboxStatusReader = reader;
+    void this.refreshSandboxStatus();
+  }
+
+  private async refreshSandboxStatus() {
+    const getStatus = this.sandboxStatusReader;
+    if (!getStatus) return;
+    const workspace = this.workspace;
+    const request = ++this.statusRequest;
+    try {
+      const status = await getStatus(workspace);
+      if (request !== this.statusRequest || workspace !== this.workspace) return;
+      this.sandbox = status;
+      this.schedule();
+    } catch {
+      if (request !== this.statusRequest || workspace !== this.workspace) return;
+      this.sandbox = '状态暂不可读';
+      this.schedule();
+    }
+  }
 
   insertPastedText(text: string) {
     this.insert(cleanText(text));
@@ -362,7 +402,18 @@ export class TuiUi {
         }
         break;
       case 'app.snapshot': this.appSnapshots.set(event.workspace, event.snapshot); break;
-      case 'workspace.changed': this.taskFocus = undefined; this.taskBrowser = undefined; this.workspace = event.workspace; this.sandbox = '待检查'; this.task = undefined; break;
+      case 'project.snapshot': this.projectSnapshots.set(event.workspace, event.snapshot); break;
+      case 'workspace.changed': {
+        this.taskFocus = undefined;
+        this.taskBrowser = undefined;
+        this.workspace = event.workspace;
+        this.sandbox = '正在读取状态';
+        this.statusRequest++;
+        const latestTask = this.tracking.active(this.workspace).at(-1) ?? this.tracking.latest(this.workspace);
+        this.task = latestTask ? { id: latestTask.taskId, text: taskStatus(latestTask.status) } : undefined;
+        void this.refreshSandboxStatus();
+        break;
+      }
       case 'agent.message':
         if (!event.suppressDisplay) this.append(event.chat === this.options.localChat ? 'Furiosa' : `Furiosa · ${event.channelId ?? this.options.channel}`, event.text, 'agent');
         break;
@@ -392,7 +443,11 @@ export class TuiUi {
         if (event.taskId) {
           if (!event.workspace || event.workspace === this.workspace) this.task = { id: event.taskId, text: event.text };
         } else if (event.scope === 'sandbox') {
-          if (!event.workspace || event.workspace === this.workspace) this.sandbox = event.text;
+          if (!event.workspace || event.workspace === this.workspace) {
+            this.statusRequest++;
+            this.sandbox = event.text;
+            if (/就绪|准备失败|验证未通过|无头调用成功/.test(event.text)) void this.refreshSandboxStatus();
+          }
         } else this.append('进度', event.text);
         this.options.onOutput();
         break;
@@ -413,9 +468,42 @@ export class TuiUi {
     this.schedule();
   }
 
+  showGroupedPicker(groups: PickerGroup[], title?: string, cancel?: () => void, modelPanel?: { hint?: string }) {
+    this.menu = { query: '', selected: 0, commands: [], groups, title, cancel, modelPanel };
+    this.schedule();
+  }
+
   showModelInput(title: string, submit: (value: string) => void, cancel: () => void) {
     this.menu = { query: '', selected: 0, commands: [], title, submit, cancel, modelPanel: {} };
     this.schedule();
+  }
+
+  openTasks() {
+    this.taskBrowser = new TaskBrowser();
+    this.schedule();
+  }
+
+  private taskActions() {
+    const task = this.tracking.list(this.workspace).find(t => t.taskId === this.taskBrowser?.taskId);
+    if (!task) return;
+    const fail = (error: unknown) => this.showInputError(error instanceof Error ? error.message : String(error));
+    const commands: Command[] = [];
+    if (['queued', 'preparing', 'running', 'paused'].includes(task.status)) commands.push({ label: '发消息（当前回合结束后处理）', run: () => {
+      this.showModelInput(`发送给 ${task.taskId} · ${task.summary?.slice(0, 35) ?? ''}`, text => {
+        void this.actions?.appendTask?.(task.workspace, task.taskId, text)?.then(() => this.showInputError('补充消息已保存并排队'), fail);
+      }, () => {});
+    } });
+    for (const input of task.inputs ?? []) if (input.state === 'queued') commands.push({ label: `撤回：${input.text}`, run: () => {
+      void this.actions?.withdrawTask?.(task.workspace, task.taskId, input.id)?.catch(fail);
+    } });
+    if (['queued', 'preparing', 'running', 'finishing', 'paused', 'stopping'].includes(task.status)) commands.push({ label: '停止任务', run: () => {
+      if (!this.actions?.stopTask?.(task.workspace, task.taskId)) this.showInputError('任务状态已变化');
+    } });
+    if (['running', 'finishing', 'stopping', 'stop_unconfirmed'].includes(task.status)) commands.push({ label: '强制停止任务进程', run: () => { void this.actions?.forceStopTask?.(task.workspace, task.taskId).catch(fail); } });
+    const controls = task.status === 'paused' ? ['resume', 'fork'] as const : task.status === 'running' && task.providerSessionId ? ['pause'] as const : [];
+    for (const action of controls) commands.push({ label: `${{ pause: '暂停', resume: '恢复', fork: '分叉（共享文件）' }[action]}任务`, run: () => { void this.actions?.controlTask?.(action, task.workspace, task.taskId).catch(fail); } });
+    if (commands.length) this.showSessionPicker(commands, '子任务操作');
+    else this.showInputError('任务已结束，无可执行操作');
   }
 
   private commands(): Command[] {
@@ -428,9 +516,10 @@ export class TuiUi {
       { label: '恢复会话 /resume', run: send('/resume') },
       ...this.options.workspaces.map(name => ({ label: `切换工作区 ${name}`, run: send(`/workspace ${name}`) })),
       { label: '附加剪贴板图片', run: () => this.actions?.image() },
-      { label: '显示或隐藏侧栏', run: () => { this.sidebar = !this.sidebar; } },
+      { label: '显示或隐藏侧栏', run: () => { this.sidebar = !this.sidebar; if (this.sidebar) void this.refreshSandboxStatus(); } },
       { label: this.mouse ? '关闭鼠标操作' : '开启鼠标操作', run: () => this.setMouse(!this.mouse) },
       { label: '回到最新消息', run: () => this.timeline.latest() },
+      { label: '子任务列表 /tasks', run: () => this.openTasks() },
       { label: '查看当前子任务详情', run: () => { this.taskFocus = this.tracking.active(this.workspace).at(-1)?.taskId; } },
       { label: '暂停／恢复／分叉子任务', run: () => {
         const tasks = this.tracking.list(this.workspace).filter(t =>
@@ -477,15 +566,33 @@ export class TuiUi {
 
   private matches() {
     const menu = this.menu;
-    return menu?.commands.filter(command => command.label.toLowerCase().includes(menu.query.toLowerCase())) ?? [];
+    if (!menu) return [];
+    if (!menu.groups) return menu.commands.filter(command => command.label.toLowerCase().includes(menu.query.toLowerCase()));
+    return menu.groups.flatMap(group => group.commands.filter(command => command.label.toLowerCase().includes(menu.query.toLowerCase())));
+  }
+
+  private groupedEntries(): PickerEntry[] {
+    const menu = this.menu;
+    if (!menu?.groups) return [];
+    const query = menu.query.toLowerCase();
+    return menu.groups.flatMap(group => {
+      const commands = group.commands.filter(command => command.label.toLowerCase().includes(query));
+      return commands.length
+        ? [{ heading: group.label } as PickerEntry, ...commands.map(command => ({ command } as PickerEntry))]
+        : [];
+    });
   }
 
   private insert(text: string) {
-    if (this.taskBrowser && !this.menu?.submit) return;
+    if (this.taskBrowser && !this.menu) return;
     this.taskFocus = undefined;
     if (this.terminalPage) { this.terminals.get(this.workspace)?.paste(text); return; }
 
-    if (this.menu) { this.menu.query += text.replaceAll('\n', ' '); this.menu.selected = 0; }
+    if (this.menu) {
+      const query = text.replaceAll('\n', ' ');
+      this.menu.query += this.menu.groups && !this.menu.query && query === '/' ? '' : query;
+      this.menu.selected = 0;
+    }
     else {
       this.draft = this.draft.slice(0, this.cursor) + text + this.draft.slice(this.cursor);
       this.cursor += text.length;
@@ -498,6 +605,8 @@ export class TuiUi {
       if (key.ctrl && key.name === 'q') this.actions?.quit();
       else if (key.ctrl && (key.name === 'c' || key.name === 'y')) this.copySelection();
       else if (key.name === 'escape' && this.taskBrowser.clearSelection()) this.copyFeedback = '';
+      else if ((key.name === 'return' || key.name === 'enter' || text === 'a') && this.taskBrowser.taskId) this.taskActions();
+      else if ((key.name === 'escape' || key.name === 'left') && this.taskBrowser.taskId) this.taskBrowser.key('escape', this.tracking.list(this.workspace));
       else if (key.name === 'escape' || key.name === 'left') { this.copyFeedback = ''; this.taskFocus = this.tracking.active(this.workspace).find(task => task.taskId === this.taskBrowser?.taskId)?.taskId; this.taskBrowser = undefined; }
       else this.taskBrowser.key(key.name ?? text, this.tracking.list(this.workspace), Math.max(1, this.layout().height - 6));
       this.schedule();
@@ -517,7 +626,7 @@ export class TuiUi {
     }
 
     if (this.terminalPage) {
-      if (key.sequence === '\x1d' || key.ctrl && key.name === ']') { this.terminalPage = false; this.terminalUnread = false; this.schedule(); return; }
+      if (key.sequence === '\x1d' || key.ctrl && key.name === ']') { this.terminalPage = false; this.terminalUnread = false; void this.refreshSandboxStatus(); this.schedule(); return; }
       const view = this.terminals.get(this.workspace);
       if (key.shift && key.name === 'pageup') view?.page(view.terminal.rows);
       else if (key.shift && key.name === 'pagedown') view?.page(-view.terminal.rows);
@@ -660,25 +769,101 @@ export class TuiUi {
 
   }
 
-  private sidebarFields() {
+  private sidebarEntries(side = this.layout().side || this.sidebarWidth, height = Math.max(1, process.stdout.rows || 24)): { text: string; maxLines?: number; heading?: boolean }[] {
     const sandbox = this.sandbox.includes('Codex 执行配置与上次核验不一致')
       ? '运行中 · Agent 未核验'
       : this.sandbox;
     const snapshot = this.appSnapshots.get(this.workspace);
     const preview = snapshot ? appSnapshotFields(snapshot).map(([k, v]) => `${k}  ${v}`) : ['预览模式  未知', '预览状态  待查询'];
-    return ['工作区', this.workspace, `主 Agent  ${agentDisplayName(this.mainIdentities.get(this.workspace)?.provider ?? this.options.agent)}`, `${this.options.channel}  ${this.channel}`, '', '沙盒', sandbox, '', '应用预览', ...preview, '', '最近任务', this.task?.id ?? '无', this.task?.text ?? ''].map(cleanText);
+    const channelLine = this.options.channel ? `${this.options.channel}  ${this.channel}` : '外部渠道  未配置';
+    const fallbackTask = this.task ?? (() => {
+      const latest = this.tracking.active(this.workspace).at(-1) ?? this.tracking.latest(this.workspace);
+      return latest ? { id: latest.taskId, text: taskStatus(latest.status) } : undefined;
+    })();
+    const topEntries: { text: string; maxLines?: number; heading?: boolean }[] = [
+      { text: '工作区', heading: true },
+      { text: this.workspace },
+      { text: '' },
+      { text: '项目', heading: true },
+    ];
+    const bottomEntries: { text: string; maxLines?: number; heading?: boolean }[] = [
+      { text: '' },
+      { text: `主 Agent  ${agentDisplayName(this.mainIdentities.get(this.workspace)?.provider ?? this.options.agent)}` },
+      { text: channelLine },
+      { text: '' },
+      { text: '沙盒', heading: true },
+      { text: sandbox, maxLines: 3 },
+      { text: '' },
+      { text: '应用预览', heading: true },
+      ...preview.map(text => ({ text })),
+      { text: '' },
+      { text: '最近任务', heading: true },
+      { text: fallbackTask?.id ?? '无' },
+      { text: fallbackTask?.text ?? '' },
+    ];
+    const contentWidth = Math.max(1, side - 2);
+    const fixedRows = [...topEntries, ...bottomEntries].reduce(
+      (sum, entry) => sum + Math.min(entry.maxLines ?? 1, wrap(cleanText(entry.text), contentWidth).length),
+      0,
+    );
+    const projectBudget = Math.max(2, Math.max(0, height - 2) - fixedRows);
+    const projects = this.projectSnapshots.get(this.workspace);
+    let projectEntries: { text: string; maxLines?: number; heading?: boolean }[];
+    if (projects?.projects.length) {
+      const nameCounts = new Map<string, number>();
+      for (const project of projects.projects) nameCounts.set(project.name, (nameCounts.get(project.name) ?? 0) + 1);
+      const items = projects.projects.map(project => ({
+        title: (nameCounts.get(project.name) ?? 0) > 1 ? project.path : project.name,
+        detail: `  ${projectStatusLabel(project)}${project.head ? ` · ${project.head}` : ''}`,
+      }));
+      if (items.length * 2 <= projectBudget) {
+        projectEntries = items.flatMap(item => [{ text: item.title }, { text: item.detail }]);
+      } else {
+        const shown = Math.max(1, Math.floor((projectBudget - 1) / 2));
+        const hidden = items.length - shown;
+        projectEntries = [
+          ...items.slice(0, shown).flatMap(item => [{ text: item.title }, { text: item.detail }]),
+          ...(hidden > 0 ? [{ text: `… 另有 ${hidden} 个项目` }] : []),
+        ];
+      }
+    } else {
+      const emptyText = projects?.availability === 'missing_code'
+        ? '未创建 code/'
+        : projects?.availability === 'empty'
+          ? '未发现源码目录'
+          : projects?.availability === 'error'
+            ? '项目状态读取失败'
+            : '项目状态待查询';
+      projectEntries = [{ text: emptyText }];
+    }
+    return [...topEntries, ...projectEntries, ...bottomEntries].map(entry => ({ ...entry, text: cleanText(entry.text) }));
+  }
+
+  private sidebarFields() {
+    return this.sidebarEntries().map(entry => entry.text);
   }
 
   private sidebarLayout(side: number, height: number) {
-    const fields = this.sidebarFields();
+    const entries = this.sidebarEntries(side, height);
+    const contentWidth = Math.max(1, side - 2);
     let offset = 0;
-    const rows = fields.flatMap((text, index) => {
+    const rows = entries.flatMap(entry => {
+      const text = entry.text;
       const base = offset;
       offset += text.length + 1;
-      return wrap(text, side - 2).slice(0, index === 6 ? 3 : 1)
-        .map(row => ({ text: row.text, offset: base + row.offset }));
+      const wrapped = wrap(text, contentWidth);
+      const limit = entry.maxLines ?? 1;
+      const visible = wrapped.slice(0, limit);
+      if (wrapped.length > limit && visible.length) {
+        const last = visible[visible.length - 1];
+        visible[visible.length - 1] = {
+          ...last,
+          text: contentWidth >= 2 ? `${clip(last.text, contentWidth - 1)}…` : clip(last.text, contentWidth),
+        };
+      }
+      return visible.map(row => ({ text: row.text, offset: base + row.offset, heading: entry.heading }));
     }).slice(0, Math.max(0, height - 2));
-    return { text: fields.join('\n'), rows };
+    return { text: entries.map(entry => entry.text).join('\n'), rows };
   }
 
   private draw() {
@@ -697,13 +882,13 @@ export class TuiUi {
     if (width - header.brandX >= 7) put(header.brandX, 0, 'WAR RIG', 7, false, theme.muted);
     if (this.taskBrowser && !this.menu) {
       put(1, 2, this.taskBrowser.header(this.tracking.list(this.workspace)), width - 2, true, theme.title);
-      put(1, 3, '↑↓ 滚动 · End 最新 · 2–4 更多信息 · Esc 返回', width - 2, false, theme.muted);
+      put(1, 3, this.taskBrowser.taskId ? 'Enter 操作/发消息 · ↑↓ 滚动 · 2–4 更多信息 · Esc 返回列表' : '↑↓ 选择 · Enter 查看 · Esc 返回对话', width - 2, false, theme.muted);
       this.taskBrowser.rows(this.tracking.list(this.workspace), width - 5, Math.max(1, height - 5)).forEach((row, i) => {
         put(2, i + 4, row, width - 5, /^(执行记录|[›✓✗$])/.test(row), /^(执行记录|[›✓✗$])/.test(row) ? theme.title : theme.body);
         const selected = this.taskBrowser?.highlight(i);
         if (selected) put(2 + widthOf(selected.before), i + 4, selected.text, width - 5 - widthOf(selected.before), false, theme.selection);
       });
-      if (height > 4) put(1, height - 1, this.copyFeedback || '拖选文本 · Ctrl+Shift+C / Ctrl+Y 复制', width - 2, false, theme.muted);
+      if (height > 4) put(1, height - 1, this.inputNotice || this.copyFeedback || '拖选文本 · Ctrl+Shift+C / Ctrl+Y 复制', width - 2, false, theme.muted);
       const trackHeight = Math.max(1, height - 5);
       const bar = this.taskBrowser.bar(trackHeight);
       if (bar) for (let row = 0; row < trackHeight; row++) {
@@ -762,13 +947,13 @@ export class TuiUi {
       for (let y = 2; y < height; y++) put(leftWidth, y, this.resizingSidebar ? '┃' : '│', 1, false, this.resizingSidebar ? theme.attachment : theme.muted);
       const range = this.sideRange();
       this.sidebarLayout(side, height).rows.forEach((row, index) => {
-        put(column + 1, index + 2, row.text, side - 2, index === 0);
+        put(column + 1, index + 2, row.text, side - 2, Boolean(row.heading), row.heading ? theme.title : undefined);
         if (!range) return;
         const start = Math.max(0, range.start - row.offset);
         const end = Math.min(row.text.length, range.end - row.offset);
         if (end <= start) return;
         const cells = widthOf(row.text.slice(0, start));
-        put(column + 1 + cells, index + 2, row.text.slice(start, end), side - 2 - cells, index === 0, theme.selection);
+        put(column + 1 + cells, index + 2, row.text.slice(start, end), side - 2 - cells, Boolean(row.heading), theme.selection);
       });
     }
     if (this.timeline.unread && (noticeHeight ? noticeY : taskY) > 2) put(2, (noticeHeight ? noticeY : taskY) - 1, `↓ ${this.timeline.unreadCount} 条新内容 · Ctrl+L`, leftWidth - 2, false, theme.muted);
@@ -810,20 +995,36 @@ export class TuiUi {
     if (this.menu) {
       const matches = this.matches();
       const panel = this.menu.modelPanel;
-      const roomy = !!panel && height >= 7;
+      const roomy = !!panel && height >= 9;
       const menuWidth = Math.max(1, Math.min(panel ? 116 : 60, panel && width >= 48 ? width - 8 : width));
       const left = Math.floor((width - menuWidth) / 2);
       const extra = roomy ? 2 : 0;
-      const count = Math.max(0, roomy ? Math.min(Math.max(8, Math.floor(height * .72)), height - 5, Math.max(3, matches.length)) : Math.min(8, height - 3));
+      const entries: PickerEntry[] = this.menu.groups ? this.groupedEntries() : matches.map(command => ({ command }));
+      const selectedCommand = matches[this.menu.selected];
+      const selectedEntry = Math.max(0, entries.findIndex(entry => entry.command === selectedCommand));
+      const count = Math.max(0, roomy ? Math.min(Math.max(3, Math.floor(height * .62)), height - 6, Math.max(3, entries.length)) : Math.min(8, Math.max(0, height - 3)));
       const y = Math.max(0, Math.floor((height - count - 2 - extra) / 2));
-      const first = Math.max(0, this.menu.selected - count + 1);
+      const first = Math.max(0, Math.min(Math.max(0, entries.length - count), selectedEntry - count + 1));
       for (let line = 0; line < count + 2 + extra; line++) put(left, y + line, ' '.repeat(menuWidth), menuWidth, false, theme.menu);
       put(left, y, `── ${this.menu.title ?? '命令面板'} · Esc 返回/取消`, menuWidth, false, { ...theme.menu, ...theme.title });
-      put(left, y + 1, `> ${this.menu.query}`, menuWidth, false, theme.menu);
-      matches.slice(first, first + count).forEach((command, index) => put(left, y + index + 2, `${first + index === this.menu!.selected ? '›' : ' '} ${command.label}`, menuWidth, false, first + index === this.menu!.selected ? { ...theme.menu, ...theme.menuSelected } : theme.menu));
+      put(left, y + 1, this.menu.groups && !this.menu.query ? '> / 筛选模型…' : `> ${this.menu.query}`, menuWidth, false, theme.menu);
+      entries.slice(first, first + count).forEach((entry, index) => {
+        const command = entry.command;
+        if (!command) {
+          put(left + 1, y + index + 2, `· ${entry.heading}`, menuWidth - 2, true, { ...theme.menu, ...theme.title });
+          return;
+        }
+        const selected = command === selectedCommand;
+        put(left, y + index + 2, `${selected ? '›' : ' '} ${command.label}`, menuWidth, false, selected ? { ...theme.menu, ...theme.menuSelected } : theme.menu);
+      });
       if (roomy) {
-        put(left + 1, y + count + 2, panel.hint ?? (matches.length ? `${this.menu.selected + 1} / ${matches.length} 项` : this.menu.submit ? '输入模型别名或完整名称' : '没有匹配项'), menuWidth - 2, false, { ...theme.menu, ...theme.title });
-        put(left + 1, y + count + 3, this.menu.submit ? 'Enter 下一步   Esc 返回' : '↑↓ 选择   Enter 确认   Esc 返回/取消   直接输入筛选', menuWidth - 2, false, theme.menu);
+        const modelIndex = matches.slice(0, this.menu.selected + 1).filter(command => !/CLI 默认|输入模型别名|返回 Agent|取消，不做更改/u.test(command.label)).length;
+        const modelCount = matches.filter(command => !/CLI 默认|输入模型别名|返回 Agent|取消，不做更改/u.test(command.label)).length;
+        const groupHint = this.menu.groups
+          ? (modelCount ? `${modelIndex} / ${modelCount} 个模型` : '没有匹配的模型')
+          : undefined;
+        put(left + 1, y + count + 2, panel.hint ?? (groupHint ?? (matches.length ? `${this.menu.selected + 1} / ${matches.length} 项` : this.menu.submit ? '输入模型别名或完整名称' : '没有匹配项')), menuWidth - 2, false, { ...theme.menu, ...theme.title });
+        put(left + 1, y + count + 3, this.menu.submit ? 'Enter 下一步   Esc 返回' : '↑↓ 选择   Enter 确认   Esc 返回   直接输入筛选', menuWidth - 2, false, theme.menu);
       }
       cursorX = left + Math.min(menuWidth - 1, 2 + widthOf(this.menu.query)); cursorY = y + 1;
     }

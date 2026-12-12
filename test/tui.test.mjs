@@ -234,6 +234,13 @@ test('streaming Markdown preserves a draft and reading interactions in a PTY', t
   assert.equal(result.status, 0, `${result.error ?? ''}\n${result.stdout}\n${result.stderr}`);
 });
 
+test('sidebar drag selection and sandbox status copy survive resize in a PTY', t => {
+  if (process.platform === 'win32') return t.skip('POSIX PTY required');
+  if (spawnSync('python3', ['--version']).error) return t.skip('Python 3 required for PTY harness');
+  const result = spawnSync('python3', ['test/tui-stream-pty.py', '--sidebar'], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(result.status, 0, `${result.error ?? ''}\n${result.stdout}\n${result.stderr}`);
+});
+
 test('cached markdown reflow agrees with cold layout after late style and text changes', () => {
   const live = new Timeline();
   const initial = '[早期链接][ref]\n\n## 标题\n\n' + '中文与 **重点** 👋\n\n'.repeat(50);
@@ -444,6 +451,23 @@ test('footer directory follows workspace changes and newline shortcuts still edi
   assert.equal(submitted, 'first\nsecond\n');
 });
 
+test('TUI sandbox refresh replaces stale failures with readiness and ignores prior-workspace results', async () => {
+  const { TuiUi } = await import('../dist/ui/tui/index.js');
+  const ui = new TuiUi({ workspace: 'one', workspaces: ['one', 'two'], localChat: 'local', agent: 'codex', channel: '', onOutput() {} });
+  let resolveOne;
+  ui.setSandboxStatusReader(name => name === 'one'
+    ? new Promise(resolve => { resolveOne = resolve; })
+    : Promise.resolve('就绪 · 可派发 codex'));
+  ui.render({ kind: 'progress', scope: 'sandbox', workspace: 'one', text: 'Codex 探测超时（60 秒）' });
+  ui.render({ kind: 'workspace.changed', workspace: 'two' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.sandbox, '就绪 · 可派发 codex');
+  resolveOne('Codex 探测超时（60 秒）');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.sandbox, '就绪 · 可派发 codex');
+  ui.close();
+});
+
 test('toolbar shares precise clickable tabs across pages and keeps branding minimal', async () => {
   const { toolbar } = await import('../dist/ui/tui/toolbar.js');
   const { defaultTheme, terminalStyle } = await import('../dist/ui/tui/theme.js');
@@ -521,4 +545,41 @@ test('slash recommendations complete without sending and Escape preserves the dr
   assert.deepEqual(sent, ['/resume']);
   ui.restoreDraft('/model sonnet');
   assert.equal(ui.layout().suggestions.length, 0);
+});
+
+test('sidebar wraps sandbox up to 3 lines, caps overflowing projects, and restores task summary on workspace switch', async () => {
+  const { TuiUi } = await import('../dist/ui/tui/index.js');
+  const { formatSandboxStatus } = await import('../dist/sandbox/index.js');
+  assert.equal(formatSandboxStatus({ state: 'not_running', agents: [] }, { hasActiveSandbox: false, hasDraft: false }), '尚未配置沙盒');
+  assert.equal(formatSandboxStatus({ state: 'not_running', agents: [] }, { hasActiveSandbox: false, hasDraft: true }), '待启用沙盒草稿');
+  assert.equal(formatSandboxStatus({ state: 'not_running', agents: [] }, { hasActiveSandbox: true }), '容器未运行');
+
+  const ui = new TuiUi({ workspace: 'a', workspaces: ['a', 'b'], localChat: 'local', agent: 'codex', channel: '', onOutput() {} });
+  let resolveOld;
+  ui.setSandboxStatusReader(() => new Promise(resolve => { resolveOld = resolve; }));
+  ui.render({ kind: 'progress', scope: 'sandbox', workspace: 'a', text: '沙盒配置第一段需要折行展示很多个字符来验证最多保留三行不会在插入项目区块后被截成一行' });
+  resolveOld('过期的旧状态');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(ui.sidebarFields().join('\n'), /沙盒配置第一段/);
+
+  ui.render({
+    kind: 'project.snapshot', workspace: 'a',
+    snapshot: {
+      checkedAt: 'now', availability: 'observed',
+      projects: Array.from({ length: 6 }, (_, i) => ({ name: `repo-${i}`, path: `repo-${i}`, isGit: true, branch: 'main', head: '12345678', dirty: false })),
+    },
+  });
+  const layout = ui.sidebarLayout(26, 25);
+  assert.ok(layout.rows.filter(r => r.text.includes('沙盒配置') || r.text.includes('来验证') || r.text.includes('不会被')).length >= 2);
+  assert.ok(layout.rows.some(r => r.text.includes('另有')));
+  assert.ok(layout.rows.some(r => r.text === '应用预览'));
+  assert.ok(layout.rows.some(r => r.text === '最近任务'));
+
+  ui.render({ kind: 'task.state', workspace: 'a', taskId: 't-100', status: 'running', summary: 'test' });
+  ui.render({ kind: 'workspace.changed', workspace: 'b' });
+  assert.equal(ui.task, undefined);
+  ui.render({ kind: 'workspace.changed', workspace: 'a' });
+  assert.deepEqual(ui.task, { id: 't-100', text: '执行中' });
+  assert.match(ui.sidebarFields().join('\n'), /外部渠道  未配置/);
+  ui.close();
 });

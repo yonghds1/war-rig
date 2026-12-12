@@ -43,6 +43,7 @@ async function call(name, args) {
     fs.writeFileSync(process.env.RIG_FIXTURE_RELEASE + '-ids', JSON.stringify([a.id,b.id,c.id]));
   }
   else if (input.endsWith('start task')) await call('dispatch', {agent:'codex', task:'test task'});
+  else if (input.endsWith('placeholder output')) await call('dispatch', {agent:'codex', task:'placeholder output'});
   else if (input.endsWith('status now')) {
     await call('refresh_service', {service: 'backend'});
     const execution = await call('status', {});
@@ -145,7 +146,6 @@ test('main session answers while child runs and reports completion to original c
     await rm(dir, { recursive: true });
   }
 });
-
 
 const dockerSmoke = process.env.RIG_DOCKER_TEST === '1';
 test('dispatches into a real Docker container and returns shared output', { skip: !dockerSmoke, timeout: 120000 }, async () => {

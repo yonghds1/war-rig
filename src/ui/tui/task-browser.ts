@@ -85,6 +85,7 @@ export class TaskBrowser {
       `脚本阶段（非实时）：${t.stageReport ? `${t.stageReport.text} · 收到于 ${new Date(t.stageReport.receivedAt).toLocaleTimeString()}` : '暂无阶段证据'}`,
       '业务验收：未由 Rig 确认，请查看任务验证结果',
       '', '最近活动记录', ...activities.slice(-5).reverse().map(line => toolActivityLabel(line)),
+      '', '补充消息', ...(t.inputs ?? []).map(input => `${({ queued: '已排队', delivering: '正在处理', processed: '回合已结束', unprocessed: '未处理', withdrawn: '已撤回' } as Record<string, string>)[input.state] ?? input.state} · ${input.text}`),
       '', '执行记录', t.output ?? '暂无输出',
       ...section('2', '原始任务要求', [t.summary ?? '未记录']),
       ...section('3', '全部活动（缓存）', activities.length ? [...activities].reverse().map(line => toolActivityLabel(line)) : ['暂无']),
@@ -127,6 +128,12 @@ export class TaskBrowser {
     this.rows(tasks, width - 5, height); // Reflow before hit testing after resize.
     if (event.release) { this.drag = undefined; this.selecting = false; return; }
     const row = event.y - 4;
+    if (!this.taskId && !event.release && event.button === 0 && row >= 0 && row < height) {
+      const first = Math.max(0, this.selected - height + 1);
+      this.selected = Math.min(tasks.length - 1, first + row);
+      this.taskId = tasks[this.selected]?.taskId;
+      return;
+    }
     const button = event.button & ~28;
     const bar = this.bar(height);
     if (button === 32 && this.drag !== undefined && bar?.travel) {
