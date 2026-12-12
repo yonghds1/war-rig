@@ -15,6 +15,11 @@ export type ReplyObserver = (event: ReplyDisplayEvent) => boolean | void;
 export type Execution = {
   id: string;
   acceptedAt: string;
+  attempt?: number;
+  runId?: string;
+  processStarted?: boolean;
+  processContainer?: string;
+  persistence?: Promise<void>;
   ws: Workspace;
   chat: string;
   channelId?: string;
@@ -35,7 +40,10 @@ export type Execution = {
   recentSteps?: string[];
   followUp?: string;
   pendingInput?: string;
+  inputs?: { id: string; text: string; state: 'queued' | 'delivering' | 'processed' | 'unprocessed' | 'withdrawn' }[];
+  stopRequested?: boolean;
   pauseRequested?: boolean;
+  outputCircuitBreak?: boolean;
   forkSessionId?: string;
   parentTaskId?: string;
   timer?: NodeJS.Timeout;

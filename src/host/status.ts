@@ -2,7 +2,7 @@ import { readAppSnapshot, appSnapshotFields } from '../sandbox/app-status.js';
 import { config } from '../core/config.js';
 import { gitIdentityStatus } from '../sandbox/git-identity.js';
 import type { Runtime } from '../runtime/index.js';
-import { active, app, previewUrls, workspaceProgress, type Workspace } from '../sandbox/index.js';
+import { active, app, formatSandboxStatus, previewUrls, workspaceProgress, type Workspace } from '../sandbox/index.js';
 
 // `/status` 的只读汇总：供 Console 打印，也供 TUI 状态栏订阅。
 export async function readStatusFields(ws: Workspace, runtime: Runtime, previewPort: number): Promise<[string, string][]> {
@@ -19,7 +19,7 @@ export async function readStatusFields(ws: Workspace, runtime: Runtime, previewP
     ['阶段', wp.stage], ['源码目录', wp.codeDirs.join(', ') || '无'],
     ['可派发', wp.readiness.agents.join(', ') || '无'], ['应用', appHealth],
   ];
-  const sandboxState = { ready: '运行中 · Agent 已核验', unverified: '运行中 · Agent 未通过当前核验', not_running: '未运行', docker_unavailable: '无法查询 Docker', environment_stale: '运行中 · 环境配置已过期' }[wp.readiness.state];
+  const sandboxState = formatSandboxStatus(wp.readiness, { hasActiveSandbox: wp.hasActiveSandbox, hasDraft: wp.hasDraft });
   fields.push(['沙盒', sandboxState], ['Git 身份', await gitIdentityStatus(ws, await config())]);
   const diagnostic = wp.readiness.diagnostic ?? wp.readiness.reason;
   if (diagnostic) fields.push(['核验说明', diagnostic]);

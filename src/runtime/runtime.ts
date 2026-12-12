@@ -1,4 +1,6 @@
+import { claimTaskInputs, settleTaskInputs } from './task-inputs.js';
 import { appendTaskOutput, taskOutput, taskStageReport } from '../agents/task-output.js';
+import { UnavailableReasoningCircuit } from '../agents/output-circuit.js';
 import { readAuthorizedSource, sourceAccessRoots } from './source-access.js';
 import { saveLocalModelPreference, type LocalModelPreference } from '../core/local-model-preference.js';
 import { taskTimeoutMinutes, taskTimeoutLabel, taskDeadline, taskEndReason } from './task-deadline.js';
@@ -12,7 +14,7 @@ import { AppServerUnavailableError, CodexAppServerSession } from '../agents/code
 import { agentProgress, agentText, runAgent, type Provider } from '../agents/runtime.js';
 import type { ChannelMessage as Message } from '../channels/types.js';
 import { stageAttachments, type StoredAttachment } from '../core/attachments.js';
-import { effectivePreviewPort, getChannelConfig, home, read, save, workspace, type Config } from '../core/config.js';
+import { updateModelLane, effectivePreviewPort, getChannelConfig, home, read, save, workspace, type Config } from '../core/config.js';
 import { anySignal } from '../core/signal.js';
 import { defaultModelOptions, modelOptions, resolveRoles, validateModelName } from '../core/roles.js';
 import { writeTask } from '../core/tasks.js';
@@ -90,7 +92,7 @@ export class Runtime {
     const ws = this.currentWorkspace();
     saveLocalModelPreference(stateDir(ws), null);
     this.mainModelChoices.delete(this.modelScope());
-    if (this.mainProvider() !== (this.config.roleModels?.main?.provider ?? this.config.main)) this.localScopes.set(ws.name, randomUUID());
+    if (this.mainProvider() !== (this.config.lanes?.main?.provider ?? this.config.roleModels?.main?.provider ?? this.config.main)) this.localScopes.set(ws.name, randomUUID());
     this.localAgents.delete(ws.name);
   }
   selectMainAgentModel(provider: Provider, model: string | null, remember = false) {
@@ -107,7 +109,7 @@ export class Runtime {
     return changed;
   }
   mainProvider(): Provider {
-    const provider = this.localAgents?.get(this.currentWorkspace().name) ?? this.config.roleModels?.main?.provider ?? this.config.main;
+    const provider = this.localAgents?.get(this.currentWorkspace().name) ?? this.config.lanes?.main?.provider ?? this.config.roleModels?.main?.provider ?? this.config.main;
     if (!provider) throw new Error('尚未配置主 Agent，请先运行 rig init');
     return provider;
   }
@@ -121,6 +123,19 @@ export class Runtime {
     const env = { ...process.env }; delete env.RIG_WECOM_SECRET;
     const reader = new CodexAppServerSession({ cwd: stateDir(this.currentWorkspace()), options: [], env });
     try { return await reader.listModels(); } finally { reader.close(); }
+  }
+  modelLane(lane: 'main' | 'child') { return this.config.lanes?.[lane]; }
+  childAgentChoices() { return this.config.agents; }
+  async saveModelLane(lane: 'main' | 'child', provider?: Provider, model?: string | null) {
+    if (provider && !(lane === 'main' ? this.mainAgentChoices() : this.childAgentChoices()).includes(provider)) {
+      throw new Error('该 Agent 未登记或验证');
+    }
+    const binding = provider ? { provider, model: model == null ? null : validateModelName(model) } : lane === 'child' && model === null ? null : undefined;
+    const settings = await updateModelLane(lane, binding, this.config);
+    Object.assign(this.config, settings);
+  }
+  configuredModels(provider: Provider): { alias: string; model: string }[] {
+    return Object.entries(this.config.models?.[provider] ?? {}).map(([alias, model]) => ({ alias, model }));
   }
   selectCodexModel(model: string | null) {
     if (this.mainProvider() !== 'codex') throw new Error('当前主 Agent 不是 Codex');
@@ -332,13 +347,78 @@ export class Runtime {
     }
     this.persistentMain.clear();
     await Promise.allSettled([...this.turns.values(), ...this.background.values(), this.setup]);
+    await Promise.allSettled([...this.executions.values()].map(task => task.persistence));
   }
 
   stopTask(workspace: string, taskId: string) {
     const task = this.executions.get(taskId);
-    if (!task || task.ws.name !== workspace || task.id !== taskId || !['queued', 'preparing', 'running', 'finishing'].includes(task.status)) return false;
+    if (!task || task.ws.name !== workspace || task.id !== taskId || !['queued', 'preparing', 'running', 'finishing', 'paused', 'stopping'].includes(task.status)) return false;
+    if (task.status === 'paused') {
+      task.status = 'cancelled';
+      for (const input of task.inputs ?? []) if (['queued', 'delivering'].includes(input.state)) input.state = 'unprocessed';
+      void this.publishTaskInputs(task).catch(() => this.logEvent('停止状态保存失败', task.id));
+      this.executions.delete(taskId);
+      return true;
+    }
+    task.stopRequested = true;
+    task.pauseRequested = false;
+    task.status = 'stopping';
     task.controller.abort();
+    this.publish({ kind: 'task.state', workspace, taskId, status: task.status, attempt: task.attempt });
     return true;
+  }
+
+  async forceStopTask(workspace: string, taskId: string) {
+    const task = this.executions.get(taskId);
+    if (!task || task.ws.name !== workspace) throw new Error('未找到活动任务');
+    this.stopTask(workspace, taskId);
+    await this.terminateTaskProcess(task, true);
+    if (this.background.has(taskId)) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try { await Promise.race([this.background.get(taskId), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('进程终止请求已发送，任务仍在收尾；请查看状态')), 8000); })]); }
+      finally { clearTimeout(timer); }
+    }
+    if (task.status === 'stop_unconfirmed') await this.terminateTaskProcess(task, true);
+    if (task.status === 'stop_unconfirmed') {
+      task.status = 'cancelled';
+      await this.persistTask(task, task.agent as Provider);
+      await this.publishTaskInputs(task);
+      this.executions.delete(taskId);
+      this.executionRoots.delete(taskId);
+    }
+    if (!['cancelled', 'stopped'].includes(task.status)) throw new Error('停止仍在收尾，请查看任务状态');
+  }
+
+  private async terminateTaskProcess(task: Execution, force = false) {
+    if (!task.processStarted) return;
+    if (!task.runId) throw new Error('缺少执行标识，无法确认进程归属');
+    const file = `/rig-agent/execution-${task.runId}.pid`;
+    // PID and start time must both match before signalling. Poll after KILL.
+    const script = `touch "$1.stop" || exit 2
+test -f "$1" || exit 0
+read -r pid born < "$1"
+case "$pid:$born" in *[!0-9:]*|:*) exit 2;; esac
+[ "$pid" -gt 1 ] || exit 2
+alive() { test -r "/proc/$pid/stat" || return 1; now=$(sed 's/.*) //' "/proc/$pid/stat" | awk '{print $20}'); [ "$now" = "$born" ] || return 1; }
+if test -r "/proc/$pid/stat" && ! alive; then exit 4; fi
+if /bin/kill -0 -- "-$pid" 2>/dev/null; then
+  if [ "$2" != KILL ]; then /bin/kill -TERM -- "-$pid" 2>/dev/null || true; sleep 1; fi
+  /bin/kill -KILL -- "-$pid" 2>/dev/null || true
+fi
+group_alive() {
+  for stat in /proc/[0-9]*/stat; do
+    fields=$(sed 's/.*) //' "$stat" 2>/dev/null) || continue
+    set -- $fields
+    [ "$3" = "$pid" ] && [ "$1" != Z ] && [ "$1" != X ] && return 0
+  done
+  return 1
+}
+n=0
+while group_alive; do
+  n=$((n+1)); [ "$n" -lt 20 ] || exit 3; sleep 0.1
+done`;
+    const result = await execute('docker', ['exec', task.processContainer ?? container(task.ws), 'sh', '-c', script, 'rig-stop', file, force ? 'KILL' : 'TERM'], { timeout: 5000 });
+    return result;
   }
 
   interrupt() {
@@ -430,6 +510,7 @@ export class Runtime {
     const role = planning ? 'sandbox-setup' : 'main';
     const roleBinding = probe ? undefined : this.config.roleModels?.[role];
     const mainBinding = probe ? undefined : this.config.roleModels?.main;
+    const lane = !probe && !planning && !channelId ? this.config.lanes?.main ?? undefined : undefined;
     const provider = !probe && !planning && !channelId ? this.mainProvider() : roleBinding?.provider ?? this.config.main;
     if (!provider) throw new Error('请先运行 rig init');
     const binding = roleBinding?.provider === provider ? roleBinding : (planning && mainBinding?.provider === provider ? mainBinding : undefined);
@@ -506,14 +587,14 @@ export class Runtime {
         await save(dir, 'memory.json', { ...previous, [key]: note });
         return '已记录';
       } },
-      ...(!channelId ? { task_append: {
+      ...({ task_append: {
         description: '仅当用户明确要求给现有子任务补充内容时使用。按任务编号将文本排到其下一轮，不会打断当前回合，也不能扩大原授权。目标不明确时先确认。只问进度用 status；独立任务走 dispatch；要求立即制止操作走 stop，不得用追加代替停止。工具返回已排队不代表已执行。',
         fields: ['taskId', 'text'],
-        call: ({ taskId, text }: Record<string, string>) => {
-          this.queueTaskInput(ws.name, taskId, chat, text, scope);
+        call: async ({ taskId, text }: Record<string, string>) => {
+          await this.queueTaskInput(ws.name, taskId, chat, text, scope, channelId);
           return `任务 ${taskId}：已排队，当前回合正常结束后处理。`;
         },
-      } } : {}),
+      } }),
       dispatch: { description: '派发源码分析（含只读）或开发任务。由宿主 Rig 检查就绪，无需先运行 doctor；成功立即返回编号。若需子 Agent 查看本轮图片或文件附件，在可选 images（或 attachments）参数传入逗号分隔的附件 id；可选 modelId 为所选 Agent 的原生模型名称，无需登记，与 model 别名互斥；容器网关限制仍生效。若子 Agent 完成后需要由你继续执行下一步（例如调用 app_register + app_start），在可选 followUp 传入后续动作说明，Rig 会自动唤醒你接力', fields: ['agent', 'task'], optional: ['role', 'model', 'modelId', 'images', 'attachments', 'followUp'], call: async ({ agent, task, role = 'developer', model, modelId, images: imageIds, attachments: attachmentIds, followUp, ...extra }) => {
         requireReady();
         if (Object.hasOwn(extra, 'mode')) throw new Error('dispatch 不再支持 mode 参数；请把操作范围直接写入 task 后重新派发');
@@ -521,7 +602,10 @@ export class Runtime {
         if (!position || role === 'main' || role === 'sandbox-setup') throw new Error('请选择已登记的执行角色');
         const dispatchAttachments = this.resolveAttachmentIds(ws, [imageIds, attachmentIds].filter(Boolean).join(','));
         const preferred = this.config.roleModels?.[role];
-        const mainPreferred = this.config.roleModels?.main;
+        const childConfigured = this.config.lanes?.child;
+        const child = childConfigured ?? undefined;
+        if (!preferred && child && !model && !modelId) agent = child.provider;
+        const mainPreferred = childConfigured === undefined && !preferred ? this.config.roleModels?.main : undefined;
         const canApplyDefaultCodex = agent !== 'codex' || (!this.config.reuseHostCodex && !this.config.workspaceCodex?.[ws.name]);
         const alias = model ?? (
           preferred?.provider === agent
@@ -532,7 +616,9 @@ export class Runtime {
         const aliasOptions = modelId ? ['--model', validateModelName(modelId)] : modelOptions(this.config, agent as Provider, alias);
         const options = aliasOptions.length
           ? aliasOptions
-          : (canApplyDefaultCodex ? defaultModelOptions(this.config, agent as Provider) : []);
+          : child?.provider === agent && !preferred
+            ? (child.model ? ['--model', child.model] : [])
+            : (canApplyDefaultCodex ? defaultModelOptions(this.config, agent as Provider) : []);
         const modelLabel = modelId ?? alias ?? options[1];
         const readiness = await sandboxReadiness(ws);
         requireReady();
@@ -564,7 +650,7 @@ export class Runtime {
         const taskPrompt = `${position.name}。${position.prompt}\n${APP_PREVIEW_POLICY}\n任务：${task}`;
         const verificationNote = agent === 'codex' && readyNow ? readiness.diagnostic : undefined;
         const submitted = await this.enqueueExecution(execution, agent as Provider, taskPrompt, options, label, readyNow, dispatchAttachments, verificationNote);
-        return { id: execution.id, ...(verificationNote ? { verificationNote } : {}), role: position.name, agent, model: options[1] ?? 'Codex/CLI 默认', ...(submitted.status === 'queued' ? { status: 'queued' } : readyNow ? {} : { status: 'preparing_sandbox' }) };
+        return { id: execution.id, ...(verificationNote ? { verificationNote } : {}), role: position.name, agent, model: options[1] ?? 'CLI 默认', ...(submitted.status === 'queued' ? { status: 'queued' } : readyNow ? {} : { status: 'preparing_sandbox' }) };
       } },
       refresh_service: {
         description: '刷新当前开发执行所属工作区的已登记服务，并检查应用就绪',
@@ -730,10 +816,11 @@ export class Runtime {
       pause: { description: '暂停已绑定会话的运行任务', fields: ['taskId'], call: ({ taskId }) => { requireReady(); return this.controlTask('pause', ws.name, chat, taskId, channelId); } },
       resume: { description: '恢复已暂停的任务', fields: ['taskId'], call: ({ taskId }) => { requireReady(); return this.controlTask('resume', ws.name, chat, taskId, channelId); } },
       fork: { description: '分叉原生会话，不复制文件', fields: ['taskId'], call: ({ taskId }) => { requireReady(); return this.controlTask('fork', ws.name, chat, taskId, channelId); } },
-      stop: { description: '按任务编号停止运行或排队中的子任务；仅有一个可停止任务时可省略编号', fields: [], optional: ['taskId'], call: ({ taskId }) => {
-        const tasks = [...this.executions.values()].filter(task => task.ws.name === ws.name && task.chat === chat && task.channelId === channelId && (channelId || task.localSession === this.localScope(ws.name)) && !task.controller.signal.aborted && ['queued', 'preparing', 'running', 'finishing'].includes(task.status));
+      stop: { description: '按任务编号停止运行或排队中的子任务；仅有一个可停止任务时可省略编号；force=true 立即强制终止任务进程组', fields: [], optional: ['taskId', 'force'], call: async ({ taskId, force }) => {
+        const tasks = [...this.executions.values()].filter(task => task.ws.name === ws.name && task.chat === chat && task.channelId === channelId && (channelId || task.localSession === this.localScope(ws.name)) && ['queued', 'preparing', 'running', 'finishing', 'paused', 'stop_unconfirmed'].includes(task.status));
         if (!taskId && tasks.length > 1) throw new Error('有多个任务；请从 status 查询并指定 taskId');
         const task = taskId ? tasks.find(item => item.id === taskId) : tasks[0];
+        if (task && force === 'true') { await this.forceStopTask(ws.name, task.id); return `已强制停止：${task.id}`; }
         if (!task || !this.stopTask(ws.name, task.id)) throw new Error('没有匹配的可停止任务');
         return `已发出停止请求：${task.id}`;
       } },
@@ -906,8 +993,9 @@ export class Runtime {
       const explicitOptions = modelOptions(this.config, provider, binding?.alias);
       const choiceKey = JSON.stringify([ws.name, this.localScope(ws.name)]);
       const nativeChoice = !probe && !planning && !channelId && this.mainModelChoices.has(choiceKey);
-      const effectiveModelOptions = nativeChoice ? (this.mainModelChoices.get(choiceKey) ? ['--model', this.mainModelChoices.get(choiceKey)!] : []) : explicitOptions.length
-        ? explicitOptions
+      const effectiveModelOptions = nativeChoice ? (this.mainModelChoices.get(choiceKey) ? ['--model', this.mainModelChoices.get(choiceKey)!] : []) : lane?.provider === provider
+        ? (lane.model ? ['--model', lane.model] : [])
+        : explicitOptions.length ? explicitOptions
         : (!probe ? defaultModelOptions(this.config, provider) : []);
       const selectedModel = effectiveModelOptions[1];
       const reportModel = (model: string | undefined, source: 'requested' | 'reported') => {
@@ -1054,12 +1142,12 @@ export class Runtime {
   async idle() { while (this.background.size) await Promise.allSettled(this.background.values()); }
 
   private async persistTask(e: Execution, agent: Provider) {
-    await writeTask({
+    const record = structuredClone({
       id: e.id,
       workspace: e.ws.name,
       agent,
       acceptedAt: e.acceptedAt,
-      localSession: e.localSession, parentTaskId: e.parentTaskId,
+      localSession: e.localSession, parentTaskId: e.parentTaskId, inputs: e.inputs, attempt: e.attempt,
       timeoutMinutes: e.timeoutMinutes, deadlineAt: e.deadlineAt, providerSessionId: e.providerSessionId, requestedModel: e.requestedModel, reportedModel: e.reportedModel,
       summary: e.summary, role: e.role, startedAt: e.startedAt, lastEventAt: e.lastEventAt,
       status: e.status,
@@ -1067,20 +1155,44 @@ export class Runtime {
       result: e.result || undefined,
       refresh: e.refreshStatus,
     });
-    this.publish({ kind: 'task.state', workspace: e.ws.name, taskId: e.id, status: e.status, timeoutMinutes: e.timeoutMinutes, deadlineAt: e.deadlineAt, providerSessionId: e.providerSessionId, requestedModel: e.requestedModel, reportedModel: e.reportedModel, summary: e.summary, role: e.role, agent, acceptedAt: e.acceptedAt, startedAt: e.startedAt, lastEventAt: e.lastEventAt, activity: e.currentStep, ...(e.result && !['preparing', 'running', 'finishing'].includes(e.status) ? { detail: e.result } : {}) });
+    const previous = e.persistence ?? Promise.resolve();
+    const write = previous.catch(() => {}).then(() => writeTask(record));
+    e.persistence = write;
+    await write;
+    this.publish({ kind: 'task.state', workspace: e.ws.name, taskId: e.id, status: e.status, attempt: e.attempt, timeoutMinutes: e.timeoutMinutes, deadlineAt: e.deadlineAt, providerSessionId: e.providerSessionId, requestedModel: e.requestedModel, reportedModel: e.reportedModel, summary: e.summary, role: e.role, agent, acceptedAt: e.acceptedAt, startedAt: e.startedAt, lastEventAt: e.lastEventAt, activity: e.currentStep, ...(e.result && !['preparing', 'running', 'finishing'].includes(e.status) ? { detail: e.result } : {}) });
   }
 
-  queueTaskInput(workspace: string, taskId: string, chat: string, input: string, localSession = this.localScope(workspace)) {
+  async queueTaskInput(workspace: string, taskId: string, chat: string, input: string, localSession = this.localScope(workspace), channelId?: string) {
     const task = this.executions.get(taskId);
     const text = input.trim();
     if (!text || text.length > 4000) throw new Error('补充要求须为 1–4000 字符');
-    if (this.closing || !task || task.id !== taskId || task.ws.name !== workspace ||
-        task.chat !== chat || task.channelId || task.localSession !== localSession ||
-        task.status !== 'running' || task.controller.signal.aborted) {
-      throw new Error('仅可向当前本地会话中正在运行的子任务追加要求');
+    if (this.closing || !task || task.ws.name !== workspace || task.chat !== chat ||
+        task.channelId !== channelId || (!channelId && task.localSession !== localSession) ||
+        !['queued', 'preparing', 'running', 'paused'].includes(task.status) || task.stopRequested) {
+      throw new Error('仅可向当前会话中活动或暂停的子任务追加要求');
     }
-    if (task.pendingInput) throw new Error('已有一条待处理的补充要求');
-    task.pendingInput = text;
+    task.inputs ??= [];
+    if (task.inputs.length >= 100) throw new Error('消息记录已满');
+    const id = randomUUID().slice(0, 8);
+    task.inputs.push({ id, text, state: 'queued' });
+    try { await this.publishTaskInputs(task); }
+    catch (error) { task.inputs = task.inputs.filter(input => input.id !== id); throw error; }
+    return id;
+  }
+
+  async withdrawTaskInput(workspace: string, taskId: string, chat: string, inputId: string, localSession = this.localScope(workspace)) {
+    const task = this.executions.get(taskId);
+    if (!task || task.ws.name !== workspace || task.chat !== chat || task.channelId || task.localSession !== localSession) throw new Error('未找到当前会话任务');
+    const input = task.inputs?.find(item => item.id === inputId);
+    if (!input || input.state !== 'queued') throw new Error('消息已开始处理或不可撤回');
+    input.state = 'withdrawn';
+    try { await this.publishTaskInputs(task); } catch (error) { input.state = 'queued'; throw error; }
+  }
+
+  private async publishTaskInputs(task: Execution) {
+    await this.persistTask(task, task.agent as Provider);
+    this.publish({ kind: 'task.state', workspace: task.ws.name, taskId: task.id, status: task.status,
+      attempt: task.attempt, inputs: task.inputs?.map(input => ({ ...input })) });
   }
 
   async controlTask(action: 'pause' | 'resume' | 'fork', workspaceName: string, chat: string, taskId: string, channelId?: string) {
@@ -1109,8 +1221,8 @@ export class Runtime {
         const options = task.requestedModel ? ['--model', task.requestedModel] : [];
         return this.enqueueExecution({ ...task, status: this.background.size ? 'queued' : 'preparing',
           result: '', startedAt: undefined, deadlineAt: undefined, pauseRequested: false,
-          timer: undefined, pendingInput: undefined, controller: new AbortController() }, provider,
-        `继续原任务。先核对中断前已完成的操作，不要盲目重做；沿用原授权。${task.pendingInput ? `\n尚未处理完的补充要求：${task.pendingInput}` : ''}`,
+          timer: undefined, pendingInput: undefined, stopRequested: false, inputs: task.inputs?.map(input => ({ ...input, state: input.state === 'delivering' ? 'queued' as const : input.state })), controller: new AbortController() }, provider,
+        `继续原任务。先核对中断前已完成的操作，不要盲目重做；沿用原授权。`,
         options, `${task.role} · ${provider}`, false);
     }
     if (action === 'pause') {
@@ -1129,7 +1241,11 @@ export class Runtime {
 
   private async enqueueExecution(execution: Execution, provider: Provider, taskPrompt: string, options: string[], label: string, readyNow: boolean, dispatchAttachments: StoredAttachment[] = [], verificationNote?: string) {
     const root = await realpath(join(execution.ws.root, 'code')).catch(() => undefined);
+    execution.attempt = (execution.attempt ?? 0) + 1;
+    execution.runId = randomUUID();
+    execution.processStarted = false;
     if (this.closing || this.setup) throw new Error('Rig 当前不接受新任务');
+    if ([...this.executions.values()].some(task => task.status === 'stop_unconfirmed' && (task.ws.name === execution.ws.name || !root || !this.executionRoots.get(task.id) || root === this.executionRoots.get(task.id) || root.startsWith(this.executionRoots.get(task.id)! + sep) || this.executionRoots.get(task.id)!.startsWith(root + sep)))) throw new Error('存在停止未确认的任务；请先强制停止并确认退出');
     if (this.background.has(execution.id)) throw new Error('任务已在队列中');
     const previous = [...this.background].filter(([id]) => {
       const other = this.executions.get(id);
@@ -1142,7 +1258,7 @@ export class Runtime {
     if (this.background.size >= 9) throw new Error('任务队列已满；请求未受理');
     const { ws, chat, channelId } = execution;
     this.executions.set(execution.id, execution);
-    if (root && readyNow) this.executionRoots.set(execution.id, root);
+    if (root) this.executionRoots.set(execution.id, root);
     const accepted = Promise.resolve().then(async () => {
       await this.persistTask(execution, provider);
       await this.notice(chat, `[${ws.name}] 已受理任务 ${execution.id}（${label}，${queued ? '已排队，' : ''}执行时限 ${taskTimeoutLabel(execution.timeoutMinutes!)}）${verificationNote ? `\n${verificationNote}` : ''}`, channelId);
@@ -1159,9 +1275,12 @@ export class Runtime {
       if (execution.controller.signal.aborted || this.closing) {
         execution.status = 'stopped';
         execution.result = '任务在启动前已取消，未执行';
+        for (const input of execution.inputs ?? []) if (['queued', 'delivering'].includes(input.state)) input.state = 'unprocessed';
+        await this.publishTaskInputs(execution);
         await this.persistTask(execution, provider);
         return;
       }
+      if ([...this.executions.values()].some(task => task.status === 'stop_unconfirmed' && (task.ws.name === execution.ws.name || !root || !this.executionRoots.get(task.id) || root === this.executionRoots.get(task.id) || root.startsWith(this.executionRoots.get(task.id)! + sep) || this.executionRoots.get(task.id)!.startsWith(root + sep)))) throw new Error('旧任务停止未确认，排队任务未启动');
       this.execution = execution;
       this.workspaceExecutions.set(ws.name, execution);
       execution.status = 'preparing';
@@ -1185,12 +1304,13 @@ export class Runtime {
     }).catch(async () => {
       execution.status = 'failed';
       execution.result = '任务准备或状态交付失败';
+      for (const input of execution.inputs ?? []) if (['queued', 'delivering'].includes(input.state)) input.state = 'unprocessed';
       await this.persistTask(execution, provider).catch(() => {});
       this.diagnostic('执行状态无法交付主会话');
     }).finally(() => {
       this.background.delete(execution.id);
-      this.executionRoots.delete(execution.id);
-      if (execution.status !== 'paused') this.executions.delete(execution.id);
+      if (execution.status !== 'stop_unconfirmed') this.executionRoots.delete(execution.id);
+      if (!['paused', 'stop_unconfirmed'].includes(execution.status)) this.executions.delete(execution.id);
     });
     this.background.set(execution.id, work);
     await accepted;
@@ -1240,17 +1360,30 @@ export class Runtime {
     label: string,
     images: StoredAttachment[] = [],
   ) {
-    const pidFile = `/rig-agent/execution-${e.id}.pid`;
+    const pidFile = `/rig-agent/execution-${e.runId}.pid`;
+    e.processContainer = execution.launcher.at(-1);
     let outcome = 'completed';
     let blocked = false;
     let lastProgressAt = Date.now();
     let lastStep = '';
     let lastSnapshotAt = 0;
     let visibleOutput = '';
+    let streamedOutput = '';
+    const outputCircuit = new UnavailableReasoningCircuit();
     let deadline: ReturnType<typeof taskDeadline> | undefined;
     let executionSignal = e.controller.signal;
     let bindingWrite = Promise.resolve();
     let heartbeat: ReturnType<typeof setInterval> | undefined;
+    const checkOutput = (text: string) => {
+      if (e.outputCircuitBreak) return '';
+      const tripped = outputCircuit.push(text);
+      const clean = text.split('<thinking>[reasoning unavailable]</thinking>').join('').trim();
+      if (!tripped) return clean;
+      e.outputCircuitBreak = true;
+      e.controller.abort(new Error('Repeated unavailable reasoning placeholder'));
+      this.logEvent('任务输出熔断：重复推理占位文本达到阈值', e.id);
+      return clean;
+    };
     const onEvent = (event: Record<string, unknown>) => {
       e.lastEventAt = Date.now();
       const item = event.item as { type?: string; aggregated_output?: unknown } | undefined;
@@ -1259,6 +1392,7 @@ export class Runtime {
       }
       const step = agentProgress(event);
       if (step) {
+        outputCircuit.reset();
         e.currentStep = step;
         if (e.recentSteps?.[e.recentSteps.length - 1] !== step) {
           e.recentSteps = [...(e.recentSteps ?? []), step].slice(-5);
@@ -1271,19 +1405,24 @@ export class Runtime {
           this.progress(line, 'task', e.id);
         }
       }
-      const answer = agentText(event);
+      const rawAnswer = agentText(event);
+      const answer = rawAnswer ? rawAnswer.split('<thinking>[reasoning unavailable]</thinking>').join('').trim() : undefined;
       const stageReport = taskStageReport(event);
       const entries = taskOutput(event);
+      if (e.outputCircuitBreak) entries.length = 0;
+      else for (let i = 0; i < entries.length; i++) entries[i] = entries[i].split('<thinking>[reasoning unavailable]</thinking>').join('').trim();
       if (answer) entries.push(answer);
-      if (entries.length) visibleOutput = appendTaskOutput(visibleOutput, entries);
-      e.result = (answer ?? e.result).slice(-6000);
+      if (entries.length) { visibleOutput = appendTaskOutput(visibleOutput, entries); streamedOutput = ''; }
+      if (!e.outputCircuitBreak) e.result = (answer ?? e.result).slice(-6000);
       if (step || stageReport || entries.length || Date.now() - lastSnapshotAt >= 1000) {
         lastSnapshotAt = Date.now();
-        this.publish({ kind: 'task.state', workspace: e.ws.name, taskId: e.id, status: e.status, lastEventAt: e.lastEventAt, activity: e.currentStep, output: visibleOutput, ...(stageReport ? { stageReport: { text: stageReport, receivedAt: e.lastEventAt } } : {}) });
+        this.publish({ kind: 'task.state', workspace: e.ws.name, taskId: e.id, status: e.status, attempt: e.attempt, lastEventAt: e.lastEventAt, activity: e.currentStep, output: appendTaskOutput(visibleOutput, [streamedOutput]), ...(stageReport ? { stageReport: { text: stageReport, receivedAt: e.lastEventAt } } : {}) });
       }
     };
     try {
       if (this.setup) throw new Error(this.notReady);
+      e.controller.signal.throwIfAborted();
+      await execute('docker', ['exec', e.processContainer!, 'sh', '-c', 'command -v setsid >/dev/null && command -v awk >/dev/null && command -v sed >/dev/null && test -x /bin/kill'], { timeout: 5000 }).catch(() => { throw new Error('容器缺少任务控制依赖 setsid、awk 或 /bin/kill；请补齐沙盒依赖后重试'); });
       e.controller.signal.throwIfAborted();
       e.requestedModel = execution.options?.includes('--model') ? execution.options[execution.options.indexOf('--model') + 1] : e.requestedModel;
       e.status = 'running';
@@ -1312,8 +1451,8 @@ export class Runtime {
       }, 10000);
       heartbeat.unref?.();
       const signal = executionSignal;
-      const launch = [...execution.launcher, 'sh', '-c',
-        'printf "%s\\n" "$$" > "$1" || exit 1; shift; exec "$@"', 'rig-execution', pidFile];
+      const launch = [...execution.launcher, 'setsid', '-w', 'sh', '-c',
+        "test ! -f \"$1.stop\" || exit 125; born=$(awk '{print $22}' /proc/$$/stat); printf '%s %s\\n' \"$$\" \"$born\" > \"$1\" || exit 1; test ! -f \"$1.stop\" || exit 125; shift; exec \"$@\"", 'rig-execution', pidFile];
       const imageAttachments = images.filter(item => item.kind === 'image');
       const fileAttachments = images.filter(item => item.kind === 'file');
       const finalPrompt = fileAttachments.length
@@ -1321,9 +1460,14 @@ export class Runtime {
         : prompt;
       let nextPrompt = finalPrompt;
       let sessionId: string | undefined = e.providerSessionId;
-      let activeInput: string | undefined;
+      await e.persistence;
+      let activeInputs = claimTaskInputs(e);
+      if (activeInputs.length) nextPrompt += `\n用户补充要求：\n${activeInputs.map(input => input.text).join("\n")}`;
       try {
+        await this.publishTaskInputs(e);
         for (;;) {
+          signal.throwIfAborted();
+          e.processStarted = true;
           sessionId = await runAgent({
             provider,
             sessionId: sessionId ?? e.forkSessionId,
@@ -1334,6 +1478,16 @@ export class Runtime {
             options: execution.options,
             images: sessionId ? [] : imageAttachments.map(img => ({ path: img.containerPath, hostPath: img.hostPath, mimeType: img.mimeType })),
             prompt: nextPrompt,
+            onTextDelta: delta => {
+              const clean = checkOutput(delta);
+              if (clean && !e.outputCircuitBreak) {
+                e.result = `${e.result}${clean}`.slice(-6000);
+                streamedOutput = `${streamedOutput}${clean}`.slice(-6000);
+                e.lastEventAt = Date.now();
+                this.publish({ kind: 'task.state', workspace: e.ws.name, taskId: e.id, status: e.status, attempt: e.attempt,
+                  lastEventAt: e.lastEventAt, output: appendTaskOutput(visibleOutput, [streamedOutput]) });
+              }
+            },
             onModel: model => {
               if (model === e.reportedModel) return;
               e.reportedModel = model;
@@ -1346,38 +1500,43 @@ export class Runtime {
             },
             signal,
           }, onEvent);
-          activeInput = undefined;
-          if (blocked || executorBlocked(e.result) || !e.pendingInput || this.closing || signal.aborted) break;
-          activeInput = e.pendingInput;
-          e.pendingInput = undefined;
-          nextPrompt = `用户补充要求（不扩大原任务授权；沿用原任务约束）：\n${activeInput}`;
+          settleTaskInputs(e, activeInputs.map(input => input.id), 'processed');
+          activeInputs = [];
+          await this.publishTaskInputs(e);
+          if (blocked || executorBlocked(e.result) || this.closing || signal.aborted) break;
+          await e.persistence;
+          activeInputs = claimTaskInputs(e);
+          if (!activeInputs.length) { e.status = 'finishing'; break; }
+          await this.publishTaskInputs(e);
+          nextPrompt = `用户补充要求（沿用原任务约束）：\n${activeInputs.map(input => input.text).join('\n')}`;
           this.progress(`[${e.id}] 开始处理补充要求`, 'task', e.id);
         }
       } catch (error) {
-        if (activeInput) {
-          e.pendingInput = [activeInput, e.pendingInput].filter(Boolean).join('\n');
-          throw new Error(`续接未完成：${String(error)}`);
-        }
+        settleTaskInputs(e, activeInputs.map(input => input.id), e.pauseRequested ? 'queued' : 'unprocessed');
         throw error;
       }
+      executionSignal.throwIfAborted();
       if (blocked || executorBlocked(e.result)) outcome = 'blocked';
     } catch (error) {
-      await execute('docker', ['exec', container(e.ws), 'sh', '-c',
-        'if [ -f "$1" ] && read -r pid < "$1"; then case "$pid" in *[!0-9]*|"") exit 1;; esac; [ "$pid" -gt 1 ] && kill -TERM "$pid"; fi', 'rig-stop', pidFile], { timeout: 5000 }).catch(() => {});
+      let stopUnconfirmed = false;
+      await this.terminateTaskProcess(e).catch(() => { stopUnconfirmed = true; });
       const diagnostic = String(error);
       outcome = executionSignal.aborted ? taskEndReason(executionSignal) : executorBlocked(diagnostic) ? 'blocked' : 'failed';
+      if (stopUnconfirmed) outcome = 'stop_unconfirmed';
       const previousResult = e.result;
-      e.result = outcome === 'timed_out' ? `执行超时：已达到 ${e.timeoutMinutes} 分钟总时限；已执行操作不会回滚，未确认任务完成。${previousResult ? `\n已收到的结果：${previousResult}` : ''}` : outcome === 'cancelled' ? `用户或宿主已请求停止；已执行操作保留。${previousResult ? `\n已收到的结果：${previousResult}` : ''}` : outcome === 'blocked' ? '执行器无法创建所需的命名空间（bwrap）；未确认任务完成' : diagnostic.split('\n')[0].slice(0, 400);
+      e.result = outcome === 'output_blocked' ? `检测到模型连续输出不可用的推理占位文本，已停止本任务；根因尚未确认。${previousResult ? `\n已收到的结果：${previousResult}` : ''}`
+        : outcome === 'stop_unconfirmed' ? `容器任务进程退出未确认；请强制停止后再派发。${previousResult ? `\n已收到的结果：${previousResult}` : ''}`
+        : outcome === 'timed_out' ? `执行超时：已达到 ${e.timeoutMinutes} 分钟总时限；已执行操作不会回滚，未确认任务完成。${previousResult ? `\n已收到的结果：${previousResult}` : ''}` : outcome === 'cancelled' ? `用户或宿主已请求停止；已执行操作保留。${previousResult ? `\n已收到的结果：${previousResult}` : ''}` : outcome === 'blocked' ? '执行器无法创建所需的命名空间（bwrap）；未确认任务完成' : diagnostic.split('\n')[0].slice(0, 400);
     } finally {
       e.status = 'finishing';
       clearInterval(heartbeat);
       deadline?.close();
       await bindingWrite;
-      await execution.close?.();
+      await execution.close?.().catch(error => this.logEvent(`执行器清理失败：${String(error)}`, e.id));
       clearTimeout(e.timer);
-      await e.refresh;
-      await execute('docker', ['exec', container(e.ws), 'unlink', pidFile], { timeout: 5000 }).catch(() => {});
-      if (outcome === 'cancelled' && e.pauseRequested && e.providerSessionId && !this.closing) {
+      await e.refresh?.catch(error => this.logEvent(`刷新失败：${String(error)}`, e.id));
+      if (outcome !== 'stop_unconfirmed') await execute('docker', ['exec', container(e.ws), 'unlink', pidFile], { timeout: 5000 }).catch(() => {});
+      if (outcome === 'cancelled' && e.pauseRequested && e.providerSessionId && !this.closing && !e.outputCircuitBreak) {
         outcome = 'paused';
         e.result = '执行已暂停；已执行的操作不会回滚。';
       }
@@ -1386,13 +1545,16 @@ export class Runtime {
         e.pendingInput = undefined;
         e.followUp = undefined;
       }
+      for (const input of e.inputs ?? []) if (['queued', 'delivering'].includes(input.state) && outcome !== 'paused') input.state = 'unprocessed';
+      if (e.stopRequested && outcome === 'completed') outcome = 'cancelled';
       e.status = outcome;
+      await this.publishTaskInputs(e).catch(() => this.logEvent('消息终态保存失败', e.id));
       await this.persistTask(e, provider).catch(() => this.logEvent('任务终态未能保存', e.id));
       this.logEvent(`执行结束 ${outcome}`, e.id);
       const notifications: Promise<void>[] = [];
       if (this.taskNotice) {
         const result = e.result || 'Agent 没有返回文本结果';
-        const labelByStatus: Record<string, string> = { paused: '已暂停', completed: '执行器已退出（不代表任务已验收）', blocked: '执行受阻', failed: '执行失败', stopped: '已停止', cancelled: '已取消', timed_out: '执行超时（不自动重跑）' };
+        const labelByStatus: Record<string, string> = { stop_unconfirmed: '停止未确认，请强制停止后再派发', paused: '已暂停', completed: '执行器已退出（不代表任务已验收）', blocked: '执行受阻', failed: '执行失败', stopped: '已停止', cancelled: '已取消', timed_out: '执行超时（不自动重跑）', output_blocked: '异常输出已熔断（不自动重跑）' };
         try {
           await this.notice(chat, `[${e.ws.name}] 任务 ${e.id}：${labelByStatus[outcome] ?? outcome}。\n${result}${e.refreshStatus ? `\n服务刷新：${e.refreshStatus}` : ''}`, e.channelId);
           if (outcome === 'completed' && e.followUp && !this.closing) {

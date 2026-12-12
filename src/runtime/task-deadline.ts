@@ -14,7 +14,8 @@ export function taskDeadline(ms: number, warn: () => void) {
 export function taskTimeoutLabel(minutes: number): string {
   return minutes === 0 ? '不限制（Rig 总时限）' : `${minutes} 分钟`;
 }
-export function taskEndReason(signal: AbortSignal): 'timed_out' | 'cancelled' | 'failed' {
+export function taskEndReason(signal: AbortSignal): 'timed_out' | 'cancelled' | 'failed' | 'output_blocked' {
   if (!signal.aborted) return 'failed';
+  if (signal.reason instanceof Error && signal.reason.message === 'Repeated unavailable reasoning placeholder') return 'output_blocked';
   return signal.reason instanceof Error && signal.reason.message === 'Task deadline exceeded' ? 'timed_out' : 'cancelled';
 }

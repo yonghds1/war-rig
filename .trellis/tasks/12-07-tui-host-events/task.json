@@ -1,0 +1,32 @@
+{
+  "id": "tui-host-events",
+  "name": "tui-host-events",
+  "title": "TUI host event architecture",
+  "description": "事件化重构 cli/start 与 Runtime 输出，为 Console/TUI 双渲染器提供统一事实源",
+  "status": "in_progress",
+  "dev_type": "backend",
+  "scope": "host-events, ui-adapter, input-router",
+  "package": null,
+  "priority": "P1",
+  "creator": "claude-agent",
+  "assignee": "claude-agent",
+  "createdAt": "2026-12-07",
+  "completedAt": null,
+  "branch": "feat/tui-host-events",
+  "base_branch": "master",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [
+    "src/host/",
+    "src/ui/",
+    "src/input/",
+    "src/cli/start.ts",
+    "src/runtime/runtime.ts"
+  ],
+  "notes": "P0 完成：start.ts 399→146 行；新增 HostEventBus/ConsoleUi/InputRouter/TurnTracker/ChannelListener；104+5 测试全绿。",
+  "meta": {}
+}

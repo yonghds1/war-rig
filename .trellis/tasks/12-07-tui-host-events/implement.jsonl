@@ -1,0 +1,5 @@
+{"file": "AGENTS.md", "reason": "项目 Agent-First 设计理念与宿主/Agent 职责边界，决定事件层不得替 Agent 做决策"}
+{"file": ".trellis/spec/frontend/index.md", "reason": "Trellis 前端/UI 规范入口，TUI 与 ConsoleUi 遵循同一质量门槛"}
+{"file": ".trellis/spec/frontend/type-safety.md", "reason": "事件联合类型与 UI 契约的类型约束"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "SessionView 与状态快照的单一事实源设计"}
+{"file": "docs/usage.md", "reason": "rig start、渠道流式回复与日志行为的现有对外约定，重构后必须保持一致"}

@@ -1,5 +1,6 @@
 import type { TaskSnapshot } from './task-tracking.js';
 import type { AppSnapshot } from '../sandbox/app-status.js';
+import type { ProjectSnapshot } from '../sandbox/project-status.js';
 import type { LocalTurnTarget, LocalTurnState } from '../runtime/local-turns.js';
 export type SessionKey = {
   sessionId: string;
@@ -24,6 +25,7 @@ export type HostEvent =
   | OperationEvent
   | { kind: 'main.model'; workspace: string; chat: string; provider: string; model?: string; source: 'requested' | 'reported' }
   | { kind: 'app.snapshot'; workspace: string; snapshot: AppSnapshot }
+  | { kind: 'project.snapshot'; workspace: string; snapshot: ProjectSnapshot }
   | ({ kind: 'local.turn'; state: LocalTurnState } & LocalTurnTarget)
   | { kind: 'workspace.changed'; workspace: string }
   | ({ kind: 'task.state' } & TaskSnapshot)

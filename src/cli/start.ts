@@ -3,13 +3,14 @@ import { showModelPicker } from '../host/model-picker.js';
 import { recentSessionHistory } from '../host/session-history.js';
 import { modelOptions, defaultModelOptions } from '../core/roles.js';
 import { AppObserver } from '../host/app-observer.js';
+import { ProjectObserver } from '../host/project-observer.js';
 import { createSessionResume } from '../host/session-resume.js';
 import { InputHistory } from '../input/history.js';
 import { randomUUID } from 'node:crypto';
 import { CodexAppServerSession } from '../agents/codex-app-server.js';
 import { sessionFile, type SessionBinding } from '../core/sessions.js';
 import { sessionTasks } from '../core/tasks.js';
-import { stateDir } from '../sandbox/index.js';
+import { active, formatSandboxStatus, readDraft, sandboxReadiness, stateDir } from '../sandbox/index.js';
 import { join } from 'node:path';
 import { createInterface, emitKeypressEvents, type Key } from 'node:readline';
 
@@ -73,9 +74,11 @@ async function runStart(args: string[], settings: Config, version: string, local
   const tui = fullScreen ? new (await import('../ui/tui/index.js')).TuiUi({
     workspace: ws.name, localChat, workspaces: Object.keys(settings.workspaces),
     directories: settings.workspaces,
-    model: restored ? restored.model : preference ? preference.model ?? undefined : (modelOptions(settings, settings.roleModels?.main?.provider ?? settings.main, settings.roleModels?.main?.alias)[1]
-      ?? defaultModelOptions(settings, settings.roleModels?.main?.provider ?? settings.main)[1]),
-    agent: restored?.provider ?? preference?.provider ?? settings.roleModels?.main?.provider ?? settings.main, channel: channelLabel, onOutput: () => tracker.markOutput(),
+    model: restored ? restored.model : preference ? preference.model ?? undefined : settings.lanes?.main
+      ? settings.lanes.main.model ?? undefined
+      : (modelOptions(settings, settings.roleModels?.main?.provider ?? settings.main, settings.roleModels?.main?.alias)[1]
+        ?? defaultModelOptions(settings, settings.roleModels?.main?.provider ?? settings.main)[1]),
+    agent: restored?.provider ?? preference?.provider ?? settings.lanes?.main?.provider ?? settings.roleModels?.main?.provider ?? settings.main, channel: channelLabel, onOutput: () => tracker.markOutput(),
   }) : undefined;
   const consoleUi = tui ? undefined : new ConsoleUi({
     terminal,
@@ -128,12 +131,32 @@ async function runStart(args: string[], settings: Config, version: string, local
   if (restored) runtime.restoreMainIdentity(restored);
   else if (preference) runtime.restoreMainPreference(preference);
   const appObserver = tui ? new AppObserver((name, snapshot) => bus.emit({ kind: 'app.snapshot', workspace: name, snapshot })) : undefined;
-  const refreshApp = () => { void appObserver?.refresh(runtime.currentWorkspace()); };
-  const removeAppListener = bus.subscribe(event => {
-    if (event.kind === 'workspace.changed' || event.kind === 'operation.state' && event.status !== 'running' || event.kind === 'task.state' && !['preparing', 'running', 'finishing'].includes(event.status)) refreshApp();
+  const projectObserver = tui ? new ProjectObserver((name, snapshot) => bus.emit({ kind: 'project.snapshot', workspace: name, snapshot })) : undefined;
+  if (tui) tui.setSandboxStatusReader(async name => {
+    const target = workspace(settings, name);
+    const [readiness, hasActiveSandbox, hasDraft] = await Promise.all([
+      sandboxReadiness(target),
+      active(target).then(() => true, () => false),
+      readDraft(target).then(() => true, () => false),
+    ]);
+    return formatSandboxStatus(readiness, { hasActiveSandbox, hasDraft });
   });
-  const appPoll = appObserver ? setInterval(refreshApp, 15000) : undefined;
+  const refreshApp = () => { void appObserver?.refresh(runtime.currentWorkspace()); };
+  const refreshProjects = () => { void projectObserver?.refresh(runtime.currentWorkspace()); };
+  const removeAppListener = bus.subscribe(event => {
+    if (event.kind === 'workspace.changed'
+      || event.kind === 'operation.state' && event.status !== 'running'
+      || event.kind === 'task.state' && !['preparing', 'running', 'finishing'].includes(event.status)
+      || event.kind === 'tool.activity' && event.state === 'returned' && (event.tool === 'app_register' || event.tool === 'app_stop')) refreshApp();
+    if (event.kind === 'workspace.changed'
+      || event.kind === 'task.state' && !['preparing', 'running', 'finishing'].includes(event.status)
+      || event.kind === 'tool.activity' && event.state === 'returned' && event.tool === 'code_clone') refreshProjects();
+  });
+  const appPoll = appObserver ? setInterval(() => { if (!tui || tui.isSidebarVisible()) refreshApp(); }, 15000) : undefined;
+  const projectPoll = projectObserver ? setInterval(() => { if (!tui || tui.isSidebarVisible()) refreshProjects(); }, 15000) : undefined;
   appPoll?.unref();
+  projectPoll?.unref();
+  refreshProjects();
   const heartbeat = terminal ? setInterval(() => {
     const hint = tracker.idleHint();
     if (hint && !shutdown.signal.aborted) print(hint);
@@ -286,9 +309,13 @@ async function runStart(args: string[], settings: Config, version: string, local
     tui?.open({
       currentWorkspace: () => runtime.currentWorkspace(),
       controlTask: async (action, workspace, taskId) => { await runtime.controlTask(action, workspace, localChat, taskId); },
+      appendTask: (workspace, taskId, text) => runtime.queueTaskInput(workspace, taskId, localChat, text),
+      withdrawTask: (workspace, taskId, inputId) => runtime.withdrawTaskInput(workspace, taskId, localChat, inputId),
+      forceStopTask: (workspace, taskId) => runtime.forceStopTask(workspace, taskId),
       stopTask: (workspace, taskId) => runtime.stopTask(workspace, taskId),
       send: text => {
         const command = text.trim();
+        if (command === '/tasks') { tui.openTasks(); return; }
         if (command === '/help') tui.append('快捷键', 'PgUp/PgDn 阅读 · Ctrl+L 回到最新 · Ctrl+Q 退出');
         if (command !== '/status') {
           if (command === '/help' || /^\/(?:workspace|ws)\s/u.test(command) || command.startsWith('!')) tui.append('操作', text);
@@ -345,7 +372,7 @@ async function runStart(args: string[], settings: Config, version: string, local
       for (const task of (await sessionTasks(ws.name, localSession)).slice(-8)) {
         if (shutdown.signal.aborted) break;
         const status = ['preparing', 'running', 'finishing'].includes(task.status) ? '状态未确认' : task.status;
-        show('历史任务', `${task.id} · ${status}${task.result ? `\n${task.result}` : ''}`);
+        show('历史任务', `${task.id} · ${status}${task.result ? `\n${task.result}` : ''}${task.inputs?.length ? `\n补充消息：\n${task.inputs.map(input => `${input.state} · ${input.text}`).join('\n')}` : ''}`);
       }
     }
     loadingHistory = false;
@@ -365,6 +392,7 @@ async function runStart(args: string[], settings: Config, version: string, local
   } finally {
     stop();
     appObserver?.close(); removeAppListener(); clearInterval(appPoll);
+    projectObserver?.close(); clearInterval(projectPoll);
     lineLoop?.dispose();
     clearInterval(heartbeat);
     clearInterval(retryNotices);

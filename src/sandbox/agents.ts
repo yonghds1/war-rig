@@ -227,6 +227,17 @@ export async function verifiedAgents(ws: Workspace): Promise<Provider[]> {
   return (await sandboxReadiness(ws)).agents;
 }
 
+export function formatSandboxStatus(readiness: Readiness, options?: { hasActiveSandbox?: boolean; hasDraft?: boolean }): string {
+  if (readiness.agents.length) return `就绪 · 可派发 ${readiness.agents.join(', ')}`;
+  if (readiness.state === 'docker_unavailable') return 'Docker 状态不可读';
+  if (readiness.state === 'not_running') {
+    if (options?.hasActiveSandbox === false) return options.hasDraft ? '待启用沙盒草稿' : '尚未配置沙盒';
+    return '容器未运行';
+  }
+  if (readiness.state === 'environment_stale') return '容器环境已过期';
+  return readiness.diagnostic ?? 'Agent 尚未验证';
+}
+
 export type WorkspaceStage =
   | 'need_code'
   | 'need_sandbox_draft'
